@@ -403,3 +403,60 @@ spec = do
             , "  return a == (uint16_t)(b - 1);"
             , "}"
             ])
+
+    it "warns when a narrow unsigned counter is compared against an unreachable bound" $ do
+        shouldWarn' (prelude ++
+            [ "int over_limit(uint16_t count, uint32_t limit) {"
+            , "  if (limit <= 65535) {"
+            , "    return (int)(limit - 1);"
+            , "  }"
+            , "  return count >= limit;"
+            , "}"
+            ])
+            [[ "error: `count` is at most 65535 (16-bit unsigned), but `limit` is always between 65536 and 4294967295, so the comparison is always false [-Wwraparound]"
+             , "   --> test.c:9:10"
+             , "    |"
+             , "   9|   return count >= limit;"
+             , "    |          ^^^^^"
+             ]]
+
+    it "warns on an unreachable bound even in functions without subtraction" $ do
+        shouldWarn' (prelude ++
+            [ "int loop_over_limit(uint32_t limit) {"
+            , "  if (limit <= 65535) {"
+            , "    return 0;"
+            , "  }"
+            , "  int total = 0;"
+            , "  for (uint16_t i = 0; i < limit; ++i) {"
+            , "    total += 1;"
+            , "  }"
+            , "  return total;"
+            , "}"
+            ])
+            [[ "error: `i` is at most 65535 (16-bit unsigned), but `limit` is always between 65536 and 4294967295, so the comparison is always true [-Wwraparound]"
+             , "   --> test.c:10:24"
+             , "    |"
+             , "  10|   for (uint16_t i = 0; i < limit; ++i) {"
+             , "    |                        ^"
+             ]]
+
+    it "warns on a narrowing unsigned cast compared to an unreachable bound" $ do
+        shouldWarn' (prelude ++
+            [ "int narrowed(uint32_t x) {"
+            , "  return (uint8_t)x >= 300;"
+            , "}"
+            ])
+            [[ "error: `(uint8_t) x` is at most 255 (8-bit unsigned), but `300` is always 300, so the comparison is always false [-Wwraparound]"
+             , "   --> test.c:6:10"
+             , "    |"
+             , "   6|   return (uint8_t)x >= 300;"
+             , "    |          ^^^^^^^^^^"
+             ]]
+
+    it "does not mislabel a signed cast of a narrow unsigned value as unsigned" $ do
+        shouldAccept' (prelude ++
+            [ "typedef signed char int8_t;"
+            , "int signed_cast(uint8_t x) {"
+            , "  return (int8_t)x >= 300;"
+            , "}"
+            ])

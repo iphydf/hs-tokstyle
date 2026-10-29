@@ -27,6 +27,8 @@ module Tokstyle.C.Analysis.Interval
     , TermKind (..)
     , Facts (..)
     , Fact (..)
+    , Bound (..)
+    , Returns (..)
     , Program (..)
     , emptyProgram
     , Function
@@ -39,6 +41,7 @@ module Tokstyle.C.Analysis.Interval
     , effects
     , subTerms
     , subTermsWith
+    , offsetFrom
     , normalise
     , convert
     , intType
@@ -128,6 +131,9 @@ data Term = Term
     , termFact    :: Maybe Fact
     , termDefault :: Maybe [Range]
     -- ^ The values the term can have when nothing else is known about it.
+    , termReturns :: Maybe Returns
+    -- ^ Set by 'withProgram' for a direct call of a function the program
+    -- defines.
     , termKind    :: TermKind
     }
 
@@ -265,6 +271,28 @@ hull xs = Range (minimum (map lo xs)) (maximum (map hi xs)) (foldr1 joinOrigin (
 -- its arguments.
 data Fact = FieldFact FieldKey | CallFact String
 
+-- | A bound on the result of a function relative to one of its parameters: the
+-- result minus the parameter is at least 'boundBelow' and at most 'boundAbove',
+-- if those are known. For example, @min@ returns at most each of its
+-- parameters.
+data Bound = Bound
+    { boundParam :: Int
+    , boundTy    :: IntTy
+    -- ^ The argument is converted to this type.
+    , boundBelow :: Maybe Integer
+    , boundAbove :: Maybe Integer
+    }
+    deriving (Eq, Show)
+
+-- | The result of a function, relative to its parameters.
+data Returns = Returns
+    { returnsBounds :: [Bound]
+    , returnsPicks  :: [(Int, IntTy)]
+    -- ^ If every return gives back one of the parameters, like @min@ and @max@,
+    -- these are the parameters with their types.
+    }
+    deriving (Eq, Show)
+
 -- | What is known about the program as a whole.
 data Program = Program
     { progFields  :: Map FieldKey [Range]
@@ -281,13 +309,18 @@ data Program = Program
     , progSelects :: Map String (Set Int)
     -- ^ For each function the program defines, the integer parameters it
     -- compares and returns, as @min@ and @max@ do.
+    , progResults :: Map String Returns
+    -- ^ The result of each function the program defines, relative to the
+    -- parameters.
+    , progDefined :: Set String
+    -- ^ The functions the program defines.
     , progSecrets :: Set Arg
     -- ^ The arguments whose output some caller wipes and none returns.
     }
     deriving (Eq)
 
 emptyProgram :: Program
-emptyProgram = Program Map.empty Map.empty Map.empty Map.empty Map.empty Set.empty
+emptyProgram = Program Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Set.empty Set.empty
 
 -- | Where a function is analysed. The locals it can track are its parameters
 -- and the locals it declares once, if it never takes their address. The
@@ -347,7 +380,7 @@ term :: MonadTrav m => Scope -> CExpr -> m Term
 term scope e = literal e >>= \case
     Just v -> do
         ty <- (>>= intType) <$> exprType e
-        return (Term e ty Nothing Nothing (TConst v))
+        return (Term e ty Nothing Nothing Nothing (TConst v))
     Nothing -> do
         k <- kind
         ty <- typeOf k
@@ -355,7 +388,7 @@ term scope e = literal e >>= \case
             (Just _, CMember{}) -> fmap FieldFact <$> fieldKey e
             (_, CCall (CVar f _) _ _) -> fmap CallFact <$> funKey (scopeUnit scope) f
             _ -> return Nothing
-        return . Term e ty fact Nothing $ case (pathOf scope e, ty) of
+        return . Term e ty fact Nothing Nothing $ case (pathOf scope e, ty) of
             (Just p, Just _) -> TLoad p
             _                -> k
   where
@@ -465,9 +498,33 @@ eval facts t = do
         TCast a -> fromMaybe unknown (eval facts a)
         TCond _ m f -> fromMaybe unknown ((++) <$> maybe (Just []) (eval facts) m <*> eval facts f)
         TAssign _ op l r -> fromMaybe unknown (assigned facts site op l r)
+        TCall _ args | Just rets <- termReturns t -> returned rets args unknown
         _ -> unknown
   where
     site = annotation (termExpr t)
+
+    -- The values of the arguments, converted to the type of the parameter.
+    argument args n ty = do
+        a <- listToMaybe (drop n args)
+        concatMap (convert site ty) <$> eval facts a
+
+    -- The result of the call. If the function always returns one of its
+    -- arguments, these are the values of those arguments, clipped to the bounds
+    -- relative to the arguments.
+    returned rets args fallback
+        | null picked = fallback
+        | otherwise = case clipRanges lower upper picked of
+            []      -> picked
+            clipped -> clipped
+      where
+        picked = case mapM (uncurry (argument args)) (returnsPicks rets) of
+            Just vs@(_ : _) -> concat vs
+            _               -> fallback
+        limits = [ ((l +) <$> boundBelow b, (h +) <$> boundAbove b)
+                 | b <- returnsBounds rets
+                 , Just (l, h) <- [valueSpan =<< argument args (boundParam b) (boundTy b)] ]
+        lower = maximum (lo (hull picked) : [ l | (Just l, _) <- limits ])
+        upper = minimum (hi (hull picked) : [ h | (_, Just h) <- limits ])
 
     binary ty op a b
         | op `elem` [CLeOp, CGrOp, CLeqOp, CGeqOp, CEqOp, CNeqOp, CLndOp, CLorOp] = Just [Range 0 1 Plain]
@@ -838,7 +895,7 @@ assume truth t facts = case termKind t of
     TLoad _ -> compareFacts (if truth then CNeqOp else CEqOp) t zero facts
     _ -> Just facts
   where
-    zero = Term (termExpr t) (termTy t) Nothing Nothing (TConst 0)
+    zero = Term (termExpr t) (termTy t) Nothing Nothing Nothing (TConst 0)
 
 -- | Narrows the paths each side of a comparison reads, given that it holds,
 -- and records how the sides relate.
@@ -912,6 +969,24 @@ stripCasts t = case termKind t of
     TCast a | Just from <- termTy a, Just to <- termTy t
             , lo (tyRange to) <= lo (tyRange from), hi (tyRange from) <= hi (tyRange to) -> stripCasts a
     _ -> t
+
+-- | The least and most a term can be minus a path, by how the paths it reads
+-- relate to it, where that is known. The branches of @?:@ count where their
+-- condition leads to them.
+offsetFrom :: Facts -> AccessPath -> Term -> (Maybe Integer, Maybe Integer)
+offsetFrom facts q t = case termKind t of
+    TCond c (Just m) f ->
+        case [ offsetFrom fs q x | (truth, x) <- [(True, m), (False, f)], Just fs <- [assume truth c facts] ] of
+            [] -> (Nothing, Nothing)
+            os -> (minimum <$> mapM fst os, maximum <$> mapM snd os)
+    _ -> case linear facts t of
+        Just (Just p, k) -> (subtract <$> diff q p <*> pure k, (+ k) <$> diff p q)
+        _                -> (Nothing, Nothing)
+  where
+    -- The most @a - b@ can be.
+    diff a b
+        | a == b = Just 0
+        | otherwise = Map.lookup (a, b) (factsDiffs facts)
 
 ------------------------------------------------------------------------------
 -- The analysis
@@ -1046,8 +1121,8 @@ nodeTermsOf scope (Node _ kind) = case kind of
                 sizes <- arraySizes derived
                 t <- term scope e
                 let path = if identToString i `Set.member` trackable scope then Just (PathVar (identToString i)) else Nothing
-                    var = Term (CVar i ni) ty Nothing Nothing (maybe (TOther []) TLoad path)
-                    assign = Term (CAssign CAssignOp (CVar i ni) e ni) ty Nothing Nothing (TAssign path CAssignOp var t)
+                    var = Term (CVar i ni) ty Nothing Nothing Nothing (maybe (TOther []) TLoad path)
+                    assign = Term (CAssign CAssignOp (CVar i ni) e ni) ty Nothing Nothing Nothing (TAssign path CAssignOp var t)
                 return ( [ (p, vt, Just t) | Just p <- [path], Just vt <- [ty] ], sizes ++ [t]
                        , sizes ++ [maybe t (const assign) ty] )
             (Just (CDeclr (Just i) derived _ _ ni), ini, _) -> do
@@ -1158,13 +1233,13 @@ dependsOn prog fn = maybe False (`Map.member` progParams prog) (fnSelf fn)
   where
     known = \case
         FieldFact k -> k `Map.member` progFields prog
-        CallFact k  -> k `Map.member` progReturns prog
+        CallFact k  -> k `Map.member` progReturns prog || k `Map.member` progResults prog
 
 -- | A term with its defaults from what is known about the program.
 withProgram :: Program -> Term -> Term
 withProgram prog = go
   where
-    go t = t { termDefault = termFact t >>= known, termKind = kind (termKind t) }
+    go t = t { termDefault = termFact t >>= known, termReturns = termFact t >>= returns, termKind = kind (termKind t) }
     kind = \case
         TBin op a b      -> TBin op (go a) (go b)
         TUnary op a      -> TUnary op (go a)
@@ -1178,6 +1253,9 @@ withProgram prog = go
     known = \case
         FieldFact k -> Map.lookup k (progFields prog)
         CallFact k  -> Map.lookup k (progReturns prog)
+    returns = \case
+        CallFact k -> Map.lookup k (progResults prog)
+        _          -> Nothing
 
 -- | The facts before each reachable node of a function, with the terms the
 -- node evaluates, given what is known about the program.
@@ -1208,9 +1286,9 @@ solveFunction prog fn = [ (n, facts, termsOf (termsAt n)) | (n, Just facts) <- M
         (Just c, TrueBranch) -> assume True c facts
         (Just c, FalseBranch) -> assume False c facts
         (Just c, CaseBranch v) | Just k <- caseValue v ->
-            compareFacts CEqOp c (Term v (termTy c) Nothing Nothing (TConst k)) facts
+            compareFacts CEqOp c (Term v (termTy c) Nothing Nothing Nothing (TConst k)) facts
         (Just c, DefaultBranch) ->
-            foldM (\f (v, k) -> compareFacts CNeqOp c (Term v (termTy c) Nothing Nothing (TConst k)) f) facts
+            foldM (\f (v, k) -> compareFacts CNeqOp c (Term v (termTy c) Nothing Nothing Nothing (TConst k)) f) facts
                 [ (v, k) | (CaseBranch v, _) <- Map.findWithDefault [] n cfg, Just k <- [caseValue v] ]
         _ -> Just facts)
       where caseValue v = nameOfNode (annotation v) >>= (`Map.lookup` fnCases fn)

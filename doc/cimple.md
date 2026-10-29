@@ -1,6 +1,6 @@
 # Cimple-based linters (`check-cimple`)
 
-There are currently 44 linters implemented, out of which 20 perform global analyses.
+There are currently 54 linters implemented, out of which 29 perform global analyses.
 In the list below, the global ones are marked specially.
 
 ## `-Waccessor-names` (global)
@@ -14,6 +14,14 @@ keep their old names, so they aren't checked.
 
 **Reason:** this naming convention makes it clear at first glance which field
 an accessor reads or writes.
+
+## `-Wallocator-swap` (global)
+
+Checks that the allocator of an object is not replaced by code that got
+the object from the function that set it.
+
+**Reason:** that function may have allocated with the old allocator, and
+what it allocated is then freed with the new one.
 
 ## `-Wassert`
 
@@ -188,6 +196,13 @@ corresponding declarations.
 **Reason:** ideally, documentation should be only in one place, but if it is
 duplicated, it should not be different.
 
+## `-Wdouble-free` (global)
+
+Checks that nothing is freed again where it may already be freed.
+
+**Reason:** the second free corrupts the allocator's bookkeeping, or frees
+memory that was allocated again in the meantime.
+
 ## `-Wenum-defines`
 
 Suggests using `enum` instead of a sequence of `#define`s for enumerations.
@@ -235,6 +250,15 @@ manually maintain them. This linter checks that the function is exactly what
 we want it to be, and the error message will say what the function should look
 like.
 
+## `-Werror-sentinels` (global)
+
+Checks that callers of functions returning multiple distinct negative error
+sentinels (e.g. -1 and -2) do not handle only one sentinel and let another
+fall through into value uses.
+
+**Reason:** treating an unhandled negative error code like -2 as a valid
+count or index causes out-of-bounds access or integer wraparound.
+
 ## `-Wfunc-prototypes`
 
 Checks that empty parameter lists in C functions are written as `(void)`.
@@ -265,6 +289,29 @@ not declared in a .h file we can include. This means we're depending on an
 unexported implementation detail, and there is no compiler that can check
 whether our declaration matches the implementation's definition.
 
+## `-Wlock-discipline` (global)
+
+Checks that fields tagged `@guarded_by lock` are written only with that
+lock held, and read with it held where the code may run on any thread, and
+that functions tagged `@requires(param, lock)` are called with the lock held.
+
+Code that does not run on any thread runs on the thread that owns the
+struct, which may read what only it writes. Memory a function has just
+allocated, and what a lock it has just made guards, are its own until it
+shares them.
+
+**Reason:** another thread can change or free what an unlocked access reads
+between its steps.
+
+## `-Wlock-order` (global)
+
+Checks for POSIX lock-order cycles (AB-BA deadlocks) and locks not released
+on all exit paths of a function.
+
+**Reason:** acquiring two locks in opposite orders on different threads can
+deadlock, and forgetting to unlock on an error return leaves the mutex held
+forever.
+
 ## `-Wlogger-calls`
 
 Checks that the format argument in LOGGER calls is a string literal.
@@ -287,6 +334,15 @@ Checks that no escape sequences are present in the logger format string.
 **Reason:** newlines, tabs, or double quotes are not permitted in log outputs
 to ensure that each log output is a single line. It's particularly easy to
 accidentally add `\n` to the end of a log format. This avoids that problem.
+
+## `-Wloop-index-skip` (global)
+
+Checks for forward loops `for (i = 0; i < s->count; ++i)` that remove
+element `i` from `s` (shifting or swap-removing subsequent elements down)
+without decrementing `i` or exiting the loop.
+
+**Reason:** removing element `i` shifts another element into slot `i`;
+incrementing `i` on the next iteration silently skips processing it.
 
 ## `-Wmalloc-call`
 
@@ -378,6 +434,13 @@ if there's none in it. Byte arrays with a length, such as names and
 messages from the network, have no NUL of their own, and memory nothing
 wrote holds whatever was there before.
 
+## `-Wnull-into-nonnull` (global)
+
+Checks that `nullptr` is never stored in a variable or field declared `_Nonnull`.
+
+**Reason:** code that trusts the declaration dereferences the pointer
+without checking it, as when an optional member is declared `_Nonnull`.
+
 ## `-Wnullability` (global)
 
 Warns when a `_Nullable` pointer is cast to a `_Nonnull` pointer or dereferenced without a null check.
@@ -430,6 +493,22 @@ that doesn't depend on its caller, e.g. an empty object.
 **Reason:** the field then has the new value, usually 0, and not the one it had,
 e.g. a message is acknowledged with id 0 after its entry was cleared.
 
+## `-Wrealloc-leak`
+
+Checks that the return value of a `realloc`-like function is not assigned
+directly back to the pointer passed into it.
+
+**Reason:** if reallocation fails and returns `nullptr`, overwriting the
+original pointer leaks the previously allocated memory.
+
+## `-Wstale-element` (global)
+
+Checks that pointers to elements of a struct's dynamic array field are not
+used after a call that may reallocate or free that array.
+
+**Reason:** reallocating a dynamic array moves its buffer in memory, leaving
+previously obtained element pointers dangling (use-after-free).
+
 ## `-Wstruct-pack` (global)
 
 Checks that `_pack` functions for `struct`s are complete and correct.
@@ -451,8 +530,31 @@ compilers.
 
 ## `-Wtagged-union` (global)
 
-Checks that all unions with incompatible types (pointers) in them are tagged,
-and when accessing their members, the tag is checked.
+Checks that a union with members of different types is tagged: it lives in
+a struct next to an enum field that says which member is set. Each member
+goes with the enum constant that is its name in upper case after the enum's
+common prefix, e.g. `friend_message` with `TOX_EVENT_FRIEND_MESSAGE`.
+
+A member can only be read where the tag is known to be its constant, from a
+`switch` or `if` on the tag or an assignment to it. Writing a member is fine,
+unless the tag is known to be another constant. The union can't be used away
+from its struct, since nothing there would say which member is set.
+
+**Reason:** reading a member other than the one that was written takes its
+bytes as another type, e.g. a number as a pointer.
+
+## `-Wthread-roles` (global)
+
+Checks that code that may run on any thread calls back only through
+callback types marked `@thread any`.
+
+A function may run on any thread when its doc comment says `@thread any`,
+or when it is passed or stored as a callback type that says so. What it
+calls runs on that thread too.
+
+**Reason:** a callback the client wrote for the thread it calls the library
+on may not be safe to call on another, as when it uses state of that thread
+or a runtime bound to it.
 
 ## `-Wtype-check` (global)
 

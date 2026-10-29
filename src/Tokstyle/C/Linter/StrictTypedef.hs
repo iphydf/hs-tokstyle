@@ -30,7 +30,7 @@ import           Language.C.Analysis.SemRep      (CompType (..),
                                                   TypeDefRef (..),
                                                   TypeName (..), TypeQuals (..),
                                                   VarDecl (..), VarName (..),
-                                                  noTypeQuals)
+                                                  declType, noTypeQuals)
 import           Language.C.Analysis.TravMonad   (Trav, TravT, getUserState,
                                                   modifyUserState)
 import           Language.C.Analysis.TypeUtils   (canonicalType, sameType)
@@ -40,7 +40,6 @@ import           Language.C.Data.Node            (NodeInfo (..), nodeInfo,
                                                   posOfNode)
 import qualified Language.C.Pretty               as C
 import           Language.C.Syntax.AST
-import           Language.C.Syntax.Constants     (CInteger (..))
 import           Prettyprinter                   (Doc, annotate, line, nest,
                                                   pretty, vsep, (<+>))
 import           Prettyprinter.Render.Terminal   (AnsiStyle, Color (..), bold,
@@ -139,6 +138,8 @@ data PathSegment
     | InPointer
     | InArray
     | InVariable String
+    | InInitialiser
+    | InCast
     deriving (Eq, Show)
 
 
@@ -154,6 +155,8 @@ describePath (s:ss) = case s of
     InPointer          -> "pointer" ++ rest
     InArray            -> "array" ++ rest
     InVariable n       -> "variable '" ++ n ++ "'" ++ rest
+    InInitialiser      -> "initialiser" ++ rest
+    InCast             -> "cast" ++ rest
   where
     rest = if null ss then "" else " -> " ++ describePath ss
 
@@ -181,6 +184,8 @@ prettyEssence = \case
 prettyEssenceBrief :: Essence -> Doc AnsiStyle
 prettyEssenceBrief = \case
     Estrict i _ -> annotate (color Blue <> bold) (pretty (idName i))
+    Eptr e      -> prettyEssenceBrief e <> "*"
+    Earray e    -> prettyEssenceBrief e <> "[]"
     e           -> prettyEssence e
 
 
@@ -203,35 +208,25 @@ recordMismatch info (Mismatch rootExpected rootActual path expected actual) =
   where
     (pos, len) = posAndLen info
 
-    isCallbackMismatch =
-        let e1 = strip rootExpected
-            e2 = strip rootActual
-        in case (e1, e2) of
-            (Estrict _ f1, Estrict _ f2) -> isFunctionEssence f1 && isFunctionEssence f2
-            _                            -> False
-      where
-        strip (Eptr e)      = strip e
-        strip (Estrict i e) = Estrict i e -- Keep the outermost strict wrapper
-        strip e             = e
-
     isDeepMismatch = case drop 1 path of
         [] -> False
         ss -> any (\case InParam{} -> True; InReturn -> True; _ -> False) ss
 
-    msg | isCallbackMismatch = "incompatible callback role"
-        | isDeepMismatch = case path of
+    msg | isDeepMismatch = case path of
             (InParam _ outerName : _) ->
                 "incompatible callback type for parameter" <+> maybe "callback" (\n -> "'" <> pretty n <> "'") outerName
-            _ -> "strict typedef mismatch"
+            _ -> "incompatible callback type"
         | otherwise = case path of
             (InReturn:_) ->
                 "returning" <+> prettyEssenceBrief actual <+> "from a function expecting" <+> prettyEssenceBrief expected
             (InParam _ n:_) ->
                 "passing" <+> prettyEssenceBrief actual <+> "to parameter" <+> maybe mempty (\name -> "'" <> pretty name <> "'") n <+> "of type" <+> prettyEssenceBrief expected
             (InVariable n:_) ->
-                "assigning" <+> prettyEssenceBrief actual <+> "to variable" <+> backticks (pretty n) <+> "of type" <+> prettyEssenceBrief expected
+                "assigning" <+> prettyEssenceBrief actual <+> "to" <+> backticks (pretty n) <+> "of type" <+> prettyEssenceBrief expected
+            (InCast:_) ->
+                "casting" <+> prettyEssenceBrief actual <+> "to" <+> prettyEssenceBrief expected
             _ ->
-                "strict typedef mismatch"
+                "initialising" <+> prettyEssenceBrief expected <+> "with" <+> prettyEssenceBrief actual
 
     spans = [ DiagnosticSpan pos len labels ]
     labels = if isDeepMismatch
@@ -251,8 +246,12 @@ recordMismatch info (Mismatch rootExpected rootActual path expected actual) =
 
     footer = deepNote ++
         [ (NoteLevel, "strict typedefs prevent accidental mixing of logically distinct types")
-        , (HelpLevel, "if this is intentional, use an explicit cast")
+        , (HelpLevel, help)
         ]
+
+    help = case path of
+        (InCast:_) -> "a cast doesn't convert between distinct types; use a function that does"
+        _          -> "if this is intentional, use an explicit cast"
 
 
 -- | Match two essences according to strict typedef rules.
@@ -315,13 +314,47 @@ matchEssence mains mode initialPath rootExpected rootActual = go initialPath roo
     go _ _ _ = []
 
 
+-- | Constants can be used as any typedef: literals, global `const` objects of
+-- a standard type like `UINT32_MAX`, and arithmetic on these.
+isConstant :: Maybe GlobalDecls -> CExpr -> Bool
+isConstant decls = go
+  where
+    go = \case
+        CConst CIntConst{}  -> True
+        CConst CCharConst{} -> True
+        CVar i _            -> maybe False (named i) decls
+        CUnary op e _              -> op `elem` [CMinOp, CPlusOp, CCompOp, CNegOp] && go e
+        CBinary _ l r _            -> go l && go r
+        CCast (CDecl specs _ _) e _ -> all isStandardSpec specs && go e
+        _                          -> False
+
+    isStandardSpec (CTypeSpec (CTypeDef i _)) = isStandardType (idName i)
+    isStandardSpec _                          = True
+
+    named i (GlobalDecls objs _ _) = case Map.lookup i objs of
+        Just (Declaration d) -> standardConst (declType d)
+        Just (ObjectDef d)   -> standardConst (declType d)
+        _                    -> False
+
+    standardConst ty = case (ty, toEssence ty) of
+        (TypeDefType _ quals _, Estandard _) -> constant quals
+        (DirectType _ quals _, Estandard _)  -> constant quals
+        _                                    -> False
+
+
 checkStrictMatch :: MatchMode -> Path -> Type -> Type -> CExpr -> Trav Env ()
-checkStrictMatch _ _ _ _ (CConst (CIntConst CInteger{} _)) = return ()
-checkStrictMatch mode path expected actual expr = do
-    mains <- mainTypedefs <$> getUserState
-    case matchEssence mains mode path (toEssence expected) (toEssence actual) of
-        []   -> return ()
-        errs -> mapM_ (recordMismatch (annotation expr)) errs
+checkStrictMatch mode path expected actual expr = (globalDecls <$> getUserState) >>= \decls -> case expr of
+    _ | isConstant decls expr -> return ()
+    -- C gives `c ? a : b` the common type of `a` and `b`, which loses their
+    -- typedefs, so we check each of them.
+    CCond c t e _ -> mapM_ branch [maybe c id t, e]
+    _ -> do
+        mains <- mainTypedefs <$> getUserState
+        case matchEssence mains mode path (toEssence expected) (toEssence actual) of
+            []   -> return ()
+            errs -> mapM_ (recordMismatch (annotation expr)) errs
+  where
+    branch e = tExpr [] RValue e >>= \ty -> checkStrictMatch mode path expected ty e
 
 
 linter :: AstActions (TravT Env Identity)
@@ -331,8 +364,8 @@ linter = astActions
             modifyUserState $ \env -> env{retTy = Just ty}
             act
             modifyUserState $ \env -> env{retTy = Nothing}
-        ObjectDef (ObjDef (VarDecl _ _ expected) (Just initializer) _) -> do
-            checkInitializer Strict expected initializer
+        ObjectDef (ObjDef (VarDecl name _ expected) (Just initializer) _) -> do
+            checkInitializer Strict (variable name) expected initializer
             act
         _ -> act
 
@@ -340,11 +373,11 @@ linter = astActions
         CCast _ e _ -> do
             castTy <- tExpr [] RValue node
             exprTy <- tExpr [] RValue e
-            checkStrictMatch Cast [] castTy exprTy e
+            checkStrictMatch Cast [InCast] castTy exprTy e
             act
         CCompoundLit _ initializer _ -> do
             tExpr [] RValue node >>= \expected ->
-                checkInitializer Lenient expected (CInitList initializer (annotation node))
+                checkInitializer Lenient [InInitialiser] expected (CInitList initializer (annotation node))
             act
         CCall fun args _ -> do
             tExpr [] RValue fun >>= \case
@@ -360,10 +393,7 @@ linter = astActions
         CAssign _ l r _ -> do
             lTy <- tExpr [] LValue l
             rTy <- tExpr [] RValue r
-            let path = case l of
-                         CVar (Ident name _ _) _ -> [InVariable name]
-                         _                       -> []
-            checkStrictMatch Strict path lTy rTy r
+            checkStrictMatch Strict [InVariable (show (C.pretty l))] lTy rTy r
             act
 
         _ -> act
@@ -386,18 +416,18 @@ linter = astActions
         checkStrictMatch Strict [InParam i Nothing] expected actual arg
     checkParam _ = return ()
 
-    checkInitializer mode ty initializer = do
+    variable (VarName (Ident name _ _) _) = [InVariable name]
+    variable _                            = [InInitialiser]
+
+    checkInitializer mode path ty initializer = do
         decls <- globalDecls <$> getUserState
         case initializer of
             CInitExpr e _ -> do
                 actual <- tExpr [] RValue e
-                checkStrictMatch mode [] ty actual e
+                checkStrictMatch mode path ty actual e
             CInitList list _ -> do
                 let mTypes = maybe [] (memberTypes ty) decls
-                mapM_ (uncurry (checkInitializerList mode)) (zip mTypes list)
-
-    checkInitializerList mode ty = \case
-        (_, initializer) -> checkInitializer mode ty initializer
+                mapM_ (\(t, (_, i)) -> checkInitializer mode [InInitialiser] t i) (zip mTypes list)
 
 
 memberTypes :: Type -> GlobalDecls -> [Type]
@@ -446,4 +476,8 @@ descr = (analyse, ("strict-typedef", Text.unlines
     , "typedefs) are not accidentally mixed, even if they have the same underlying"
     , "representation. This is particularly useful for identifiers, indices, and"
     , "role-based types."
+    , ""
+    , "Constants can be used as any typedef: literals, global `const` objects of a"
+    , "standard type like `UINT32_MAX`, and arithmetic on these. A cast from one"
+    , "typedef to another is also an error, as it doesn't convert the value."
     ]))

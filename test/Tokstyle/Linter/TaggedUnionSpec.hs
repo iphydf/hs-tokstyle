@@ -22,7 +22,7 @@ spec = do
             shouldWarn'
                 [ "typedef union Untagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Untagged;"
                 , "struct My_Struct {"
                 , "    Untagged u;"
@@ -37,10 +37,10 @@ spec = do
 
         it "accepts tagged unions" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -50,10 +50,10 @@ spec = do
 
         it "detects unguarded access to tagged union member" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -72,10 +72,10 @@ spec = do
 
         it "accepts guarded access in if statement" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -90,10 +90,10 @@ spec = do
 
         it "accepts guarded access in switch statement" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -109,17 +109,17 @@ spec = do
 
         it "detects access with the WRONG tag check" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
                 , "void test(struct My_Struct *st) {"
-                , "    if (st->tag == TAG_INT) {"
+                , "    if (st->tag == TAG_NUM) {"
                 , "        char *p = st->u.ptr;"
                 , "    }"
                 , "}"
@@ -133,17 +133,17 @@ spec = do
 
         it "detects unguarded access even if another member is guarded (updated expectation)" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
                 , "void test(struct My_Struct *st) {"
-                , "    if (st->tag == TAG_INT) {"
+                , "    if (st->tag == TAG_NUM) {"
                 , "        char *p = st->u.ptr;"
                 , "    }"
                 , "}"
@@ -157,10 +157,10 @@ spec = do
 
         it "accepts assignment-based tagging for union creation" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -174,17 +174,17 @@ spec = do
 
         it "detects incorrect assignment-based tagging" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
                 , "void test(struct My_Struct *st) {"
-                , "    st->tag = TAG_INT;"
+                , "    st->tag = TAG_NUM;"
                 , "    st->u.ptr = 0;"
                 , "}"
                 ]
@@ -197,17 +197,17 @@ spec = do
 
         it "detects access with wrong tag after assignment" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
                 , "void test(struct My_Struct *st) {"
-                , "    st->tag = TAG_INT;"
+                , "    st->tag = TAG_NUM;"
                 , "    char *p = st->u.ptr;"
                 , "}"
                 ]
@@ -218,12 +218,12 @@ spec = do
                  , "    |                     ^^^"
                  ]]
 
-        it "detects access before tag assignment" $ do
-            shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+        it "accepts a write before the tag is set" $ do
+            shouldAccept'
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -234,12 +234,6 @@ spec = do
                 , "    st->tag = TAG_PTR;"
                 , "}"
                 ]
-                [[ "warning: access to union member `ptr` is not guarded by a check on `tag` [-Wtagged-union]"
-                 , "   --> test.c:11:11"
-                 , "    |"
-                 , "  11|     st->u.ptr = 0;"
-                 , "    |           ^^^"
-                 ]]
 
         it "detects enum members matching union members out of order" $ do
             shouldWarn'
@@ -283,7 +277,7 @@ spec = do
                  , "    |               ^"
                  ]]
 
-        it "detects unguarded access to union member" $ do
+        it "detects unguarded reads but not writes" $ do
             shouldWarn'
                 [ "typedef enum Tag { TAG_A, TAG_B } Tag;"
                 , "typedef union Tagged {"
@@ -304,27 +298,21 @@ spec = do
                  , "    |"
                  , "  11|     char *p = st->u.a;"
                  , "    |                     ^"
-                 ]
-                ,[ "warning: access to union member `a` is not guarded by a check on `tag` [-Wtagged-union]"
-                 , "   --> test.c:12:11"
-                 , "    |"
-                 , "  12|     st->u.a = (char*)1;"
-                 , "    |           ^"
                  ]]
 
         it "detects out-of-order enum and union members" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_INT, TAG_PTR, TAG_UNUSED } Tag;"
+                [ "typedef enum Tag { TAG_NUM, TAG_PTR, TAG_UNUSED } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
                 ]
-                [[ "warning: order of members in union `Tagged` should be changed to `i, ptr` to match enum `Tag` [-Wtagged-union]"
+                [[ "warning: order of members in union `Tagged` should be changed to `num, ptr` to match enum `Tag` [-Wtagged-union]"
                  , "   --> test.c:6:8"
                  , "    |"
                  , "   6| struct My_Struct {"
@@ -333,10 +321,10 @@ spec = do
 
         it "supports switch on struct member tag" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -353,14 +341,14 @@ spec = do
                 , "}"
                 ]
 
-        it "ignores unknown structs even if union member name matches" $ do
-            shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+        it "detects access through a struct of unknown type" $ do
+            shouldWarn'
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
-                , "struct Known {"
+                , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
@@ -368,32 +356,89 @@ spec = do
                 , "    void *p = st->u.ptr;"
                 , "}"
                 ]
+                [[ "warning: access to union member `ptr` can't be checked: the type of the object holding `u` is unknown [-Wtagged-union]"
+                 , "   --> test.c:11:21"
+                 , "    |"
+                 , "  11|     void *p = st->u.ptr;"
+                 , "    |                     ^^^"
+                 ]
+                ]
 
-        it "ignores known untagged structs even if union member name matches" $ do
-            shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+        it "detects a tagged union used away from its tag" $ do
+            shouldWarn'
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
-                , "struct Known {"
+                , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
-                , "struct Untagged_Struct {"
+                , "struct Other {"
                 , "    Tagged u;"
                 , "};"
-                , "void test(struct Untagged_Struct *st) {"
-                , "    void *p = st->u.ptr;"
+                , "char *get(const Tagged *u) {"
+                , "    return u->ptr;"
                 , "}"
+                ]
+                [[ "warning: union `Tagged` must only be used inside `My_Struct` next to its tag `tag` [-Wtagged-union]"
+                 , "   --> test.c:11:5"
+                 , "    |"
+                 , "  11|     Tagged u;"
+                 , "    |     ^^^^^^^^"
+                 ]
+                ,[ "warning: union `Tagged` must only be used inside `My_Struct` next to its tag `tag` [-Wtagged-union]"
+                 , "   --> test.c:13:17"
+                 , "    |"
+                 , "  13| char *get(const Tagged *u) {"
+                 , "    |                 ^^^^^^^^^"
+                 ]
+                ]
+
+        it "forgets the tag when the object is replaced or given to a function" $ do
+            shouldWarn'
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
+                , "typedef union Tagged {"
+                , "    char *ptr;"
+                , "    int num;"
+                , "} Tagged;"
+                , "struct My_Struct {"
+                , "    Tag tag;"
+                , "    Tagged u;"
+                , "};"
+                , "void change(struct My_Struct *st);"
+                , "void test(struct My_Struct *st, struct My_Struct *other) {"
+                , "    if (st->tag == TAG_PTR) {"
+                , "        change(st);"
+                , "        void *p = st->u.ptr;"
+                , "    }"
+                , "    if (st->tag == TAG_PTR) {"
+                , "        st = other;"
+                , "        void *q = st->u.ptr;"
+                , "    }"
+                , "}"
+                ]
+                [[ "warning: access to union member `ptr` is not guarded by a check on `tag` [-Wtagged-union]"
+                 , "   --> test.c:14:25"
+                 , "    |"
+                 , "  14|         void *p = st->u.ptr;"
+                 , "    |                         ^^^"
+                 ]
+                ,[ "warning: access to union member `ptr` is not guarded by a check on `tag` [-Wtagged-union]"
+                 , "   --> test.c:18:25"
+                 , "    |"
+                 , "  18|         void *q = st->u.ptr;"
+                 , "    |                         ^^^"
+                 ]
                 ]
 
         it "handles logical AND in condition" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -406,30 +451,90 @@ spec = do
                 , "}"
                 ]
 
-        it "handles logical OR in condition" $ do
+        it "keeps the tag when a function gets a pointer to const" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR1, TAG_PTR2, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
+                , "} Tagged;"
+                , "struct My_Struct {"
+                , "    Tag tag;"
+                , "    Tagged u;"
+                , "};"
+                , "void look(const struct My_Struct *st);"
+                , "void test(const struct My_Struct *st) {"
+                , "    if (st->tag == TAG_PTR) {"
+                , "        look(st);"
+                , "        const void *p = st->u.ptr;"
+                , "    }"
+                , "}"
+                ]
+
+        it "forgets the tag behind a pointer inside a pointer to const" $ do
+            shouldWarn'
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
+                , "typedef union Tagged {"
+                , "    char *ptr;"
+                , "    int num;"
+                , "} Tagged;"
+                , "struct My_Struct {"
+                , "    Tag tag;"
+                , "    Tagged u;"
+                , "};"
+                , "struct Holder {"
+                , "    struct My_Struct inside;"
+                , "    struct My_Struct *behind;"
+                , "};"
+                , "void look(const struct Holder *h);"
+                , "void test(const struct Holder *h) {"
+                , "    if (h->inside.tag == TAG_PTR && h->behind->tag == TAG_PTR) {"
+                , "        look(h);"
+                , "        const void *p = h->inside.u.ptr;"
+                , "        const void *q = h->behind->u.ptr;"
+                , "    }"
+                , "}"
+                ]
+                [[ "warning: access to union member `ptr` is not guarded by a check on `tag` [-Wtagged-union]"
+                 , "   --> test.c:19:38"
+                 , "    |"
+                 , "  19|         const void *q = h->behind->u.ptr;"
+                 , "    |                                      ^^^"
+                 ]
+                ]
+
+        it "detects a member guarded by either of two tags" $ do
+            shouldWarn'
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM, TAG_STR } Tag;"
+                , "typedef union Tagged {"
+                , "    char *ptr;"
+                , "    int num;"
+                , "    char *str;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
                 , "    Tagged u;"
                 , "};"
                 , "void test(struct My_Struct *st) {"
-                , "    if (st->tag == TAG_PTR1 || st->tag == TAG_PTR2) {"
+                , "    if (st->tag == TAG_PTR || st->tag == TAG_STR) {"
                 , "        void *p = st->u.ptr;"
                 , "    }"
                 , "}"
                 ]
+                [[ "warning: access to union member `ptr` is not guarded by a check on `TAG_PTR` [-Wtagged-union]"
+                 , "   --> test.c:13:25"
+                 , "    |"
+                 , "  13|         void *p = st->u.ptr;"
+                 , "    |                         ^^^"
+                 ]
+                ]
 
         it "handles early return" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -443,10 +548,10 @@ spec = do
 
         it "detects access when OR condition is partially unrelated" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -467,10 +572,10 @@ spec = do
 
         it "supports guards in while loop condition" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -479,17 +584,17 @@ spec = do
                 , "void test(struct My_Struct *st) {"
                 , "    while (st->tag == TAG_PTR) {"
                 , "        void *p = st->u.ptr;"
-                , "        st->tag = TAG_INT;"
+                , "        st->tag = TAG_NUM;"
                 , "    }"
                 , "}"
                 ]
 
         it "supports guards in for loop condition" $ do
             shouldAccept'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -498,17 +603,17 @@ spec = do
                 , "void test(struct My_Struct *st) {"
                 , "    for (int i = 0; st->tag == TAG_PTR; ++i) {"
                 , "        void *p = st->u.ptr;"
-                , "        st->tag = TAG_INT;"
+                , "        st->tag = TAG_NUM;"
                 , "    }"
                 , "}"
                 ]
 
         it "detects access after re-assignment to unknown value" $ do
             shouldWarn'
-                [ "typedef enum Tag { TAG_PTR, TAG_INT } Tag;"
+                [ "typedef enum Tag { TAG_PTR, TAG_NUM } Tag;"
                 , "typedef union Tagged {"
                 , "    char *ptr;"
-                , "    int i;"
+                , "    int num;"
                 , "} Tagged;"
                 , "struct My_Struct {"
                 , "    Tag tag;"
@@ -526,20 +631,6 @@ spec = do
                  , "  13|     void *p = st->u.ptr;"
                  , "    |                     ^^^"
                  ]]
-
-        it "exempts IP_Union" $ do
-            shouldAccept'
-                [ "typedef union IP4 { uint32_t u32; } IP4;"
-                , "typedef union IP6 { uint8_t u8[16]; } IP6;"
-                , "typedef union IP_Union {"
-                , "    IP4 v4;"
-                , "    IP6 v6;"
-                , "} IP_Union;"
-                , "struct IP {"
-                , "    int family;"
-                , "    IP_Union ip;"
-                , "};"
-                ]
 
         it "exempts compatible types (same size, no pointers)" $ do
             shouldAccept'

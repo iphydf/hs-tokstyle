@@ -26,8 +26,7 @@ import           Prettyprinter                      (pretty, (<+>))
 import           Tokstyle.Analysis.AccessPath       (AccessPath (..),
                                                      isPathPrefixOf)
 import           Tokstyle.Cimple.Analysis.Functions (Function (..), accessPath,
-                                                     bare, definitions,
-                                                     localDecls, render,
+                                                     bare, definitions, render,
                                                      universe)
 import           Tokstyle.Common                    (backticks)
 
@@ -100,7 +99,7 @@ inferResets fns = go Map.empty
             []    -> Nothing
             found -> Just (fnName fn, List.nubBy ((==) `on` fst) found)
       where
-        own = Set.fromList (fnParams fn ++ map (Text.pack . fst) (localDecls (fnDefn fn)))
+        own = Set.fromList (fnParams fn ++ map (Text.pack . fst) (fnDecls fn))
         assigned = \case
             Fix (ExprStmt e) | Fix (AssignExpr lhs AopEq rhs) <- bare e, fixed rhs ->
                 [ (p, Set.empty) | Just p <- [accessPath lhs] ]
@@ -229,7 +228,7 @@ scan arrays file callee obj set stmts = () <$ go set (concatMap (events arrays) 
 checkFunction :: Set Text -> Resets -> Function -> State.State [Diagnostic CimplePos] ()
 checkFunction arrays resets fn = sequence_
     [ scan arrays (fnFile fn) callee obj set rest
-    | Fix (CompoundStmt stmts) <- universe (fnDefn fn)
+    | Fix (CompoundStmt stmts) <- fnNodes fn
     , (stmt, rest) <- withRest stmts
     , (callee, obj, set) <- callResets resets stmt
     ]

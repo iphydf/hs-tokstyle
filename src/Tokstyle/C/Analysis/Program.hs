@@ -48,16 +48,18 @@ import           Tokstyle.Analysis.AccessPath     (AccessPath (..))
 import           Tokstyle.C.Analysis.Access       (Access (..), accesses,
                                                    changedNames)
 import           Tokstyle.C.Analysis.CFG          (Node (..), NodeKind (..))
-import           Tokstyle.C.Analysis.Interval     (Facts, Function, IntTy (..),
-                                                   Linear (..), Origin (..),
-                                                   Program (..), Range (..),
+import           Tokstyle.C.Analysis.Interval     (Bound (..), Facts, Function,
+                                                   IntTy (..), Linear (..),
+                                                   Origin (..), Program (..),
+                                                   Range (..), Returns (..),
                                                    Term (..), TermKind (..),
                                                    anySum, atMost, constantSum,
                                                    convert, dependsOn,
                                                    emptyProgram, eval, intType,
-                                                   normalise, pathSum, plus,
-                                                   scale, solveFunction,
-                                                   subTerms, translate)
+                                                   normalise, offsetFrom,
+                                                   pathSum, plus, scale,
+                                                   solveFunction, subTerms,
+                                                   translate)
 import           Tokstyle.C.Analysis.Known        (Reach (..), harmless)
 import           Tokstyle.C.Analysis.Syntax       (exprChildren, initExprs,
                                                    localDecls, statExprs)
@@ -96,6 +98,8 @@ data Observation
     -- parameter points to.
     | Selects String Int
     -- ^ A function compares one of its integer parameters and returns it.
+    | Results String Returns
+    -- ^ The result of a function relative to its parameters.
     | Unbounded String Int
     -- ^ How far one of a function's accesses reaches into what a pointer
     -- parameter points to isn't a multiple of a parameter plus a constant.
@@ -156,6 +160,9 @@ programFrom obs = Program
         ]
     , progSelects = Map.fromListWith Set.union
         [ (k, Set.singleton n) | Selects k n <- obs, k `Set.member` defined ]
+    , progResults = Map.fromList
+        [ (k, rs) | Results k rs <- obs, k `Set.member` defined ]
+    , progDefined = defined
     , progSecrets = Set.fromList [ a | WipedOutput a <- obs ] `Set.difference` Set.fromList [ a | ReturnedOutput a <- obs ]
     }
   where
@@ -286,9 +293,41 @@ observeFunction unit locals fd@(FunDef (VarDecl self _ fty) body _) = do
                       , x <- [a, b], v <- results x, v `elem` returnedParams
                       , Just (n, ty) <- [lookup v ownParams], isJust (intType ty) ]
             Nothing -> []
+    -- For each parameter that keeps the value of the caller, the bounds of each
+    -- return relative to it, and the parameters the function returns one of. If
+    -- a return converts a value that its type can't hold, nothing is known.
+    let returns = [ x | (Node _ (StatNode CReturn{}), facts, terms) <- nodes, x <- map ((,) facts) terms ]
+        params = [ (name, n, pty) | (name, (n, ty)) <- ownParams, Just pty <- [intType ty] ]
+        results' = case (key, retTy) of
+            (Just k, Just rt) | not (null returns), all (fits rt . snd) returns ->
+                let bounds' =
+                        [ Bound n pty below above
+                        | (name, n, pty) <- params
+                        , let offsets = [ offsetFrom facts (PathVar name) x | (facts, x) <- returns ]
+                        , let below = minimum <$> mapM fst offsets
+                        , let above = maximum <$> mapM snd offsets
+                        , isJust below || isJust above ]
+                    picks = case concat <$> mapM (picked . snd) returns of
+                        Just names | all (`elem` [ name | (name, _, _) <- params ]) names ->
+                            [ (n, pty) | (name, n, pty) <- params, name `elem` names ]
+                        _ -> []
+                in [ Results k (Returns bounds' picks) | not (null bounds') || not (null picks) ]
+            _ -> []
     inits <- foldMapM localInit [ (i, ni, ini) | CDecl _ ds _ <- localDecls body, (Just (CDeclr (Just i) _ _ _ ni), Just ini@CInitList{}, _) <- ds ]
-    return (concat perNode ++ syntactic ++ inits ++ reaches ++ selects ++ map Defined (maybeToList key), (fd, fn, nodes))
+    return (concat perNode ++ syntactic ++ inits ++ reaches ++ selects ++ results' ++ map Defined (maybeToList key), (fd, fn, nodes))
   where
+    -- The parameters a returned value is, as it is or in a branch of `?:`.
+    picked x = case termKind x of
+        TLoad (PathVar v) -> Just [v]
+        TCast a | Just ty <- termTy x, fits ty a -> picked a
+        TCond _ (Just m) f -> (++) <$> picked m <*> picked f
+        _ -> Nothing
+    fits rt x = case termKind x of
+        TCond _ (Just m) f -> fits rt m && fits rt f
+        TConst v           -> lo (tyRange rt) <= v && v <= hi (tyRange rt)
+        _ -> case termTy x of
+            Just ty -> lo (tyRange rt) <= lo (tyRange ty) && hi (tyRange ty) <= hi (tyRange rt)
+            Nothing -> False
     -- The local an expression reads, or those in the branches of `?:`.
     results x = case termKind x of
         TLoad (PathVar v) -> [v]
@@ -340,7 +379,7 @@ observeFunction unit locals fd@(FunDef (VarDecl self _ fty) body _) = do
         (Just key, Nothing) -> [Escaped key]
         _                   -> mempty
     call facts t = case termKind t of
-        TCall (Term (CVar f _) _ _ _ _) args -> funKey unit f >>= \case
+        TCall (Term (CVar f _) _ _ _ _ _) args -> funKey unit f >>= \case
             Just k | (unit ++ ":") `isPrefixOf` k -> do
                 params <- calleeParams f
                 return $ case params of

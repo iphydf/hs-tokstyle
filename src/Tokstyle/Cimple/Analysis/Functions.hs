@@ -12,6 +12,7 @@ module Tokstyle.Cimple.Analysis.Functions
     , bottomUp
     , freers
     , allocators
+    , reallocators
     , bare
     , accessPath
     , mapRoot
@@ -19,17 +20,22 @@ module Tokstyle.Cimple.Analysis.Functions
     , returnOutcomes
     , branchOn
     , calleeLexeme
+    , nodeFirstLexeme
     , universe
     , strip
     , unFix'
     , intLit
     , constName
     , isNullLit
+    , isAlwaysFalse
+    , isAlwaysTrue
+    , flipEdge
+    , swapCmp
+    , exprParamIndex
+    , writtenVars
     , nullTest
     , isEnumConst
     , flagHolds
-    , localDecls
-    , assignments
     , nodeExprs
     , rootOf
     , throughPointer
@@ -41,7 +47,9 @@ import qualified Data.Graph                   as Graph
 import qualified Data.List                    as List
 import           Data.Map.Strict              (Map)
 import qualified Data.Map.Strict              as Map
-import           Data.Maybe                   (mapMaybe)
+import           Data.Maybe                   (listToMaybe, mapMaybe)
+import           Data.Set                     (Set)
+import qualified Data.Set                     as Set
 import           Data.Text                    (Text)
 import qualified Data.Text                    as Text
 import           Language.Cimple              (BinaryOp (..), Lexeme (..),
@@ -50,8 +58,9 @@ import qualified Language.Cimple              as C
 import           Language.Cimple.Pretty       (showNodePlain)
 import           Prettyprinter                (Doc, pretty)
 import           Tokstyle.Analysis.AccessPath (AccessPath (..))
-import           Tokstyle.Cimple.Analysis.CFG (EdgeType (..), Node (..),
-                                               NodeKind (..), getFuncName)
+import           Tokstyle.Cimple.Analysis.CFG (CFG, EdgeType (..), Node (..),
+                                               NodeKind (..), fromFunction,
+                                               getFuncName)
 
 
 -- | The convention a function's return value uses to report success.
@@ -70,15 +79,26 @@ data Outcome = Success | Failure
     deriving (Eq, Ord, Show, Enum, Bounded)
 
 data Function = Function
-    { fnFile   :: FilePath
-    , fnName   :: Text
-    , fnParams :: [Text]
-    , fnShape  :: Shape
-    , fnDefn   :: C.Node (Lexeme Text)
+    { fnFile     :: FilePath
+    , fnName     :: Text
+    , fnParams   :: [Text]
+    , fnShape    :: Shape
+    , fnDefn     :: C.Node (Lexeme Text)
+    -- We compute the fields below from the definition when a linter needs them.
+    , fnNodes    :: ~[C.Node (Lexeme Text)]
+    -- ^ The definition and all nodes below it.
+    , fnCFG      :: ~(Node, CFG)
+    , fnTypes    :: ~(Map Text (C.Node (Lexeme Text)))
+    -- ^ The declared type of each parameter and local variable.
+    , fnDecls    :: ~[(String, Maybe (C.Node (Lexeme Text)))]
+    -- ^ Local variables and how they are initialised.
+    , fnAssigned :: ~(Map String [C.Node (Lexeme Text)])
+    -- ^ Values assigned to a variable after it was declared.
     }
 
 universe :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)]
-universe node@(Fix n) = node : concatMap universe (foldr (:) [] n)
+universe top = go top []
+  where go node@(Fix n) ~rest = node : foldr go rest n
 
 lexemeText :: Lexeme Text -> Text
 lexemeText (L _ _ t) = t
@@ -215,27 +235,34 @@ calleeLexeme e = case unFix' (strip e) of
     LiteralExpr _ l -> l
     _               -> L (C.AlexPn 0 0 0) C.IdVar ""
 
+function :: FilePath -> Text -> [Text] -> Shape -> C.Node (Lexeme Text) -> Function
+function file name params shape defn = Function
+    { fnFile     = file
+    , fnName     = name
+    , fnParams   = params
+    , fnShape    = shape
+    , fnDefn     = defn
+    , fnNodes    = nodes
+    , fnCFG      = fromFunction defn
+    , fnTypes    = Map.fromList [ (v, ty) | Fix (VarDecl ty (L _ _ v) _) <- nodes ]
+    , fnDecls    = [ (Text.unpack v, ini) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) ini) <- nodes ]
+    , fnAssigned = Map.fromListWith (++)
+        [ (Text.unpack v, [r]) | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ r) <- nodes ]
+    }
+  where ~nodes = universe defn
+
 definitions :: [(FilePath, [C.Node (Lexeme Text)])] -> [Function]
 definitions tus = [ f | (file, nodes) <- tus, node <- nodes, f <- go file node ]
   where
     go file node@(Fix n) = case n of
         FunctionDefn _ (Fix (FunctionPrototype ret (L _ _ name) params)) body ->
-            [Function file name (mapMaybe paramName params) (shapeOf ret body) node]
+            [function file name (mapMaybe paramName params) (shapeOf ret body) node]
         _ -> concatMap (go file) (foldr (:) [] n)
     paramName = \case
         Fix (VarDecl _ (L _ _ p) _) -> Just p
         Fix (NonNullParam p)        -> paramName p
         Fix (NullableParam p)       -> paramName p
         _                           -> Nothing
-
--- | Get the local variables of a function with their initialisers.
-localDecls :: C.Node (Lexeme Text) -> [(String, Maybe (C.Node (Lexeme Text)))]
-localDecls defn = [ (Text.unpack v, ini) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) ini) <- universe defn ]
-
--- | Get the values assigned to each local variable after its declaration.
-assignments :: C.Node (Lexeme Text) -> Map String [C.Node (Lexeme Text)]
-assignments defn = Map.fromListWith (++)
-    [ (Text.unpack v, [r]) | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ r) <- universe defn ]
 
 rootOf :: AccessPath -> Maybe String
 rootOf = \case
@@ -284,7 +311,7 @@ nodeExprs (Node _ kind) = case kind of
 
 -- | Get the functions a function calls directly by name.
 callees :: Function -> [Text]
-callees fn = [ name | Fix (FunctionCall callee _) <- universe (fnDefn fn), Just name <- [getFuncName callee] ]
+callees fn = [ name | Fix (FunctionCall callee _) <- fnNodes fn, Just name <- [getFuncName callee] ]
 
 -- | Compute function summaries bottom-up over the strongly connected
 -- components of the call graph. @add@ adds a function's summary, and each
@@ -310,6 +337,48 @@ freers = Map.fromList [("free", 0), ("mem_delete", 1)]
 allocators :: Map Text Int
 allocators = Map.fromList
     [("malloc", 0), ("calloc", 0), ("mem_alloc", 1), ("mem_balloc", 1), ("mem_valloc", 1)]
+
+-- | Reallocation functions, with the position of the reallocated pointer argument.
+reallocators :: Map Text Int
+reallocators = Map.fromList
+    [("realloc", 0), ("reallocarray", 0), ("mem_realloc", 1), ("mem_vrealloc", 1), ("mem_brealloc", 1)]
+
+isAlwaysFalse :: C.Node (Lexeme Text) -> Bool
+isAlwaysFalse e = intLit e == Just 0 || constName e == Just "false"
+
+isAlwaysTrue :: C.Node (Lexeme Text) -> Bool
+isAlwaysTrue e = constName e == Just "true" || maybe False (/= 0) (intLit e)
+
+flipEdge :: EdgeType -> EdgeType
+flipEdge TrueBranch  = FalseBranch
+flipEdge FalseBranch = TrueBranch
+flipEdge e           = e
+
+swapCmp :: BinaryOp -> BinaryOp
+swapCmp = \case
+    BopLt -> BopGt
+    BopGt -> BopLt
+    BopLe -> BopGe
+    BopGe -> BopLe
+    op    -> op
+
+exprParamIndex :: Function -> C.Node (Lexeme Text) -> Maybe Int
+exprParamIndex fn e = case bare e of
+    Fix (VarExpr (L _ _ v)) -> List.elemIndex v (fnParams fn)
+    _                       -> Nothing
+
+nodeFirstLexeme :: C.Node (Lexeme Text) -> Lexeme Text
+nodeFirstLexeme node = case listToMaybe $
+    [ l | Fix (VarExpr l) <- universe node ]
+    ++ [ l | Fix (LiteralExpr _ l) <- universe node ] of
+        Just l  -> l
+        Nothing -> L (C.AlexPn 0 0 0) C.IdVar ""
+
+writtenVars :: C.Node (Lexeme Text) -> Set Text
+writtenVars stmt = Set.fromList $
+    [ v | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- universe stmt ]
+    ++ [ v | Fix (UnaryExpr op (Fix (VarExpr (L _ _ v)))) <- universe stmt, op `elem` [UopIncr, UopDecr] ]
+    ++ [ v | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) _) <- universe stmt ]
 
 bare :: C.Node (Lexeme Text) -> C.Node (Lexeme Text)
 bare = \case

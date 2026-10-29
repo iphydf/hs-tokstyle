@@ -28,8 +28,7 @@ import           Tokstyle.Analysis.AccessPath       (AccessPath (..),
 import           Tokstyle.Analysis.Dataflow         (Dataflow (..), solve,
                                                      solveBackward)
 import           Tokstyle.Cimple.Analysis.CFG       (EdgeType (..), Node (..),
-                                                     NodeKind (..),
-                                                     fromFunction)
+                                                     NodeKind (..), isFatalCall)
 import           Tokstyle.Cimple.Analysis.Functions
 import           Tokstyle.Common                    (backticks)
 
@@ -74,7 +73,7 @@ summarise fns = withUnlinks (bottomUp callees add look fns (Summary Map.empty fr
     -- function that removes one of its own arguments.
     unlinks u fn param = any (`Map.member` u) (callees fn) || or
         [ True
-        | Fix (AssignExpr l _ _) <- universe (fnDefn fn), Just p <- [accessPath l], throughPointer p
+        | Fix (AssignExpr l _ _) <- fnNodes fn, Just p <- [accessPath l], throughPointer p
         , Just root <- [rootOf p], root /= param ]
     shapes = Map.fromList [ (fnName f, fnShape f) | f <- fns ]
     add s f =
@@ -96,14 +95,14 @@ summarise fns = withUnlinks (bottomUp callees add look fns (Summary Map.empty fr
         [ case bare e of
             Fix (VarExpr (L _ _ v)) -> givenTo fn (Text.unpack v)
             e'                      -> [e']
-        | Fix (Return (Just e)) <- universe (fnDefn fn) ]
+        | Fix (Return (Just e)) <- fnNodes fn ]
     -- A local the function also stores somewhere holds memory that is not
     -- the caller's alone.
     givenTo fn v
         | v `elem` stored fn = []
-        | otherwise = [ r | (v', Just r) <- localDecls (fnDefn fn), v' == v ]
-            ++ Map.findWithDefault [] v (assignments (fnDefn fn))
-    stored fn = [ v | Fix (AssignExpr l _ r) <- universe (fnDefn fn), not (isVar l), v <- passed r ]
+        | otherwise = [ r | (v', Just r) <- fnDecls fn, v' == v ]
+            ++ Map.findWithDefault [] v (fnAssigned fn)
+    stored fn = [ v | Fix (AssignExpr l _ r) <- fnNodes fn, not (isVar l), v <- passed r ]
     isVar = \case
         Fix (VarExpr{}) -> True
         _               -> False
@@ -315,8 +314,8 @@ evalExpr summary known env later = go
 analyseFunction :: Summary -> Function -> ([Finding], Map Outcome (Set Int), Map Outcome (Set Int), Bool)
 analyseFunction summary fn = (reported, frees, keepsArgs, keepsResult)
   where
-    (entry, cfg) = fromFunction (fnDefn fn)
-    decls = localDecls (fnDefn fn)
+    (entry, cfg) = fnCFG fn
+    decls = fnDecls fn
     locals = Set.fromList (map fst decls)
     env = Env
         { envLocals = locals
@@ -324,14 +323,14 @@ analyseFunction summary fn = (reported, frees, keepsArgs, keepsResult)
         , envPointers = Set.fromList (paramPointers ++ localPointers)
         , envContains = Map.fromListWith (++)
             [ (root, passed r)
-            | Fix (AssignExpr l _ r) <- universe (fnDefn fn), Just p <- [accessPath l]
+            | Fix (AssignExpr l _ r) <- fnNodes fn, Just p <- [accessPath l]
             , not (throughPointer p), Just root <- [rootOf p], root `Set.member` locals, p /= PathVar root ]
         }
     paramPointers = case fnDefn fn of
         Fix (FunctionDefn _ (Fix (FunctionPrototype _ _ ps)) _) ->
             [ Text.unpack v | pd <- ps, Fix (VarDecl ty (L _ _ v) arrs) <- [unParam pd], isPointerType ty || not (null arrs) ]
         _ -> []
-    localPointers = [ Text.unpack v | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ v) [])) _) <- universe (fnDefn fn), isPointerType ty ]
+    localPointers = [ Text.unpack v | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ v) [])) _) <- fnNodes fn, isPointerType ty ]
     unParam = \case
         Fix (NonNullParam x)  -> unParam x
         Fix (NullableParam x) -> unParam x
@@ -369,7 +368,7 @@ analyseFunction summary fn = (reported, frees, keepsArgs, keepsResult)
         Node _ (StmtNode (Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) _))) -> [Text.unpack v]
         _ -> [ Text.unpack v | x <- nodeExprs n, Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ _) <- universe x ]
           ++ [ Text.unpack v | x <- nodeExprs n, Fix (UnaryExpr UopAddress (Fix (VarExpr (L _ _ v)))) <- universe x ]
-    assigned = assignments (fnDefn fn)
+    assigned = fnAssigned fn
     -- The locals that only hold enum constants, whose values are followed.
     flagVars = Set.fromList
         [ v | (v, ini) <- decls
@@ -469,8 +468,7 @@ analyseFunction summary fn = (reported, frees, keepsArgs, keepsResult)
         , (v, at) <- Map.toList (held after)
         ]
     -- Memory is not lost where the program stops.
-    aborts n = or [ True | x <- nodeExprs n, Fix (FunctionCall callee _) <- universe x
-                         , let L _ _ g = calleeLexeme callee, g `elem` ["abort", "exit", "LOGGER_FATAL"] ]
+    aborts n = any (any isFatalCall . universe) (nodeExprs n)
     exitLexeme = \case
         Node _ (StmtNode (Fix (Return (Just e)))) -> firstLexeme e
         _                                         -> Nothing

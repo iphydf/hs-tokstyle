@@ -71,10 +71,14 @@ import qualified Tokstyle.C.Linter.CallbackDiscipline as CallbackDiscipline (des
 import qualified Tokstyle.C.Linter.CallbackParams     as CallbackParams (descr)
 import qualified Tokstyle.C.Linter.Cast               as Cast (descr)
 import qualified Tokstyle.C.Linter.Conversion         as Conversion (descr)
+import qualified Tokstyle.C.Linter.ErrnoClobber       as ErrnoClobber (descr)
 import qualified Tokstyle.C.Linter.Interfaces         as Interfaces (descr)
 import qualified Tokstyle.C.Linter.Memcpy             as Memcpy (descr)
 import qualified Tokstyle.C.Linter.Memset             as Memset (descr)
 import qualified Tokstyle.C.Linter.Memzero            as Memzero (descr)
+import qualified Tokstyle.C.Linter.NarrowingCast      as NarrowingCast (descr,
+                                                                        looksAt)
+import qualified Tokstyle.C.Linter.SecretCompare      as SecretCompare (descr)
 import qualified Tokstyle.C.Linter.SilentFree         as SilentFree (descr)
 import qualified Tokstyle.C.Linter.SizeArg            as SizeArg (descr)
 import qualified Tokstyle.C.Linter.Sizeof             as Sizeof (descr)
@@ -99,10 +103,13 @@ linters =
     , CallbackParams.descr
     , Cast.descr
     , Conversion.descr
+    , ErrnoClobber.descr
     , Interfaces.descr
     , Memcpy.descr
     , Memset.descr
     , Memzero.descr
+    , NarrowingCast.descr
+    , SecretCompare.descr
     , SilentFree.descr
     , SizeArg.descr
     , Sizeof.descr
@@ -119,6 +126,7 @@ linters =
 intervalLinters :: [(Text, FunDef -> Bool)]
 intervalLinters =
     [ ("buffer-size", BufferSize.looksAt)
+    , ("narrowing-cast", NarrowingCast.looksAt)
     , ("truncation", Truncation.looksAt)
     , ("wraparound", Wraparound.looksAt)
     ]

@@ -2,6 +2,7 @@
 -- | The parts of statements and expressions.
 module Tokstyle.C.Analysis.Syntax
     ( exprChildren
+    , everyExpr
     , statExprs
     , initExprs
     , localDecls
@@ -23,6 +24,10 @@ exprChildren = \case
     CMember e _ _ _ -> [e]
     CSizeofExpr e _ -> [e]
     _               -> []
+
+-- | Every subexpression of an expression, including the expression itself.
+everyExpr :: CExpr -> [CExpr]
+everyExpr e = e : concatMap everyExpr (exprChildren e)
 
 -- | Every expression a statement evaluates, including in nested statements.
 statExprs :: CStat -> [CExpr]

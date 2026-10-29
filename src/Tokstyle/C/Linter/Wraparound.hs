@@ -6,16 +6,17 @@ module Tokstyle.C.Linter.Wraparound (descr, looksAt) where
 import           Control.Monad                 (forM_, when)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Text
-import           Language.C.Analysis.SemRep    (FunDef, GlobalDecls)
+import           Language.C.Analysis.SemRep    (FunDef (..), GlobalDecls)
 import           Language.C.Analysis.TravMonad (Trav)
 import           Language.C.Data.Node          (NodeInfo)
 import           Language.C.Syntax.AST         (CAssignOp (..), CBinaryOp (..),
-                                                annotation)
+                                                CExpression (..), annotation)
 import           Prettyprinter                 (pretty, (<+>))
 import           Tokstyle.C.Analysis.Interval  (Facts, IntTy (..), Origin (..),
                                                 Range (..), Term (..),
                                                 TermKind (..), canWrap, eval,
                                                 subTermsWith)
+import           Tokstyle.C.Analysis.Syntax    (everyExpr, statExprs)
 import           Tokstyle.C.Env                (Env, recordLinterError)
 import           Tokstyle.C.IntervalLinter     (analysedFunctions, exprDoc,
                                                 recordWrap, valuesDoc)
@@ -140,11 +141,45 @@ checkSignedComparison facts l r =
         Just [Range n n' _] -> n == n'
         _                   -> False
 
+-- | Warns if a narrow unsigned value (e.g. `uint8_t` or `uint16_t`) is compared
+-- against a value whose interval is strictly above the narrow type's maximum,
+-- making the comparison always true or always false (e.g. an unreachable counter
+-- limit that wraps around before matching).
+checkUnreachableBound :: Facts -> CBinaryOp -> Term -> Term -> Trav Env ()
+checkUnreachableBound facts op narrow other =
+    case (narrowUnsignedMax narrow, eval facts other) of
+        (Just (bits, maxVal), Just rs@(_ : _))
+            | minimum (map lo rs) > maxVal -> do
+                let oLo = minimum (map lo rs)
+                    oHi = maximum (map hi rs)
+                    always = if compareWith op maxVal oLo then "true" else "false"
+                recordLinterError (annotation (termExpr narrow)) $
+                    exprDoc (termExpr narrow) <+> "is at most" <+> pretty maxVal
+                    <+> "(" <> pretty bits <> "-bit unsigned), but"
+                    <+> exprDoc (termExpr other)
+                    <+> (if oLo == oHi
+                         then "is always" <+> pretty oLo
+                         else "is always between" <+> pretty oLo <+> "and" <+> pretty oHi)
+                    <> ", so the comparison is always" <+> always
+        _ -> return ()
+  where
+    narrowUnsignedMax t = case termTy t of
+        Just IntTy{tySigned = False, tyBits = b} | b > 1 && b <= 16 ->
+            Just (b, 2 ^ b - 1)
+        Just IntTy{tyBits = bOut} -> case termKind t of
+            TCast inner -> case narrowUnsignedMax inner of
+                Just r@(bIn, _) | bOut > bIn -> Just r
+                _                            -> Nothing
+            _ -> Nothing
+        _ -> Nothing
+
 checkTerm :: Facts -> Term -> Trav Env ()
 checkTerm facts t = case termKind t of
     TBin op l r | isComparison op -> do
         checkComparison facts op l r
         checkComparison facts (flipOp op) r l
+        checkUnreachableBound facts op l r
+        checkUnreachableBound facts (flipOp op) r l
         when (isRelational op) $ checkSignedComparison facts l r
     TBin CRmdOp a b -> checkRemainder facts a b
     TIndex arr i (Just len) -> checkIndex facts arr i len
@@ -152,9 +187,14 @@ checkTerm facts t = case termKind t of
     TAssign _ CAssignOp _ r -> checkPromoted facts t r
     _ -> return ()
 
--- | The functions the check looks at: those that can wrap around.
+-- | The functions the check looks at: those that can wrap around or contain
+-- comparisons (for unreachable-bound checks).
 looksAt :: FunDef -> Bool
-looksAt = canWrap
+looksAt fd = canWrap fd || hasComparison fd
+  where
+    hasComparison (FunDef _ body _) = any (any isCmp . everyExpr) (statExprs body)
+    isCmp (CBinary op _ _ _) = isComparison op
+    isCmp _                  = False
 
 analyse :: GlobalDecls -> Trav Env ()
 analyse _ = do

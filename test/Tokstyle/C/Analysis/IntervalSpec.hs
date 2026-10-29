@@ -136,7 +136,7 @@ dummy :: CExpr
 dummy = CVar (internalIdent "e") undefNode
 
 term :: World -> Expr -> Term
-term w e = Term dummy (Just (typeOf w e)) Nothing Nothing $ case e of
+term w e = Term dummy (Just (typeOf w e)) Nothing Nothing Nothing $ case e of
     Const _ v  -> TConst v
     Var n      -> TLoad (PathVar n)
     Bin op a b -> TBin op (term w a) (term w b)
@@ -260,7 +260,7 @@ spec = modifyMaxSuccess (const 2000) $ describe "the interval analysis" $ do
                         CAddAssOp -> Bin CAddOp (Var "a") e
                         CSubAssOp -> Bin CSubOp (Var "a") e
                         _         -> e
-                    assign = Term dummy (Just t) Nothing Nothing
+                    assign = Term dummy (Just t) Nothing Nothing Nothing
                         (TAssign (Just (PathVar "a")) op (term w (Var "a")) (term w e))
                 in defined w rhs $ \v ->
                     let after = w { worldVars = Map.insert "a" (t, converted t v, known) (worldVars w) }

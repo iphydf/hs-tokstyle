@@ -1,6 +1,6 @@
 # C-based linters (`check-c`)
 
-There are currently 20 linters implemented.
+There are currently 23 linters implemented.
 
 ## `-Wbool-conversion`
 
@@ -53,6 +53,15 @@ Checks for disallowed casts between incompatible types.
 
 Checks for disallowed implicit conversions.
 
+## `-Werrno-clobber`
+
+Checks that `errno` is not clobbered by an intervening function call before
+being read, and that functions overwriting `errno` save and restore it.
+
+**Reason:** helper calls such as logging or string formatting can overwrite
+`errno`, causing subsequent error checks to misclassify transient vs fatal
+errors.
+
 ## `-Winterfaces`
 
 Checks that function tables are stored with the object they take.
@@ -86,6 +95,23 @@ caller returns, and locals that are never read, are not checked.
 **Reason:** a wipe says the local holds a secret, such as a key or a
 password. An early return that skips the wipe, often on an error path,
 leaves that secret on the stack.
+
+## `-Wnarrowing-cast`
+
+Checks that what a function the program defines returns is only cast to an
+integer type of fewer bits where, given the arguments, it fits.
+
+**Reason:** a cast silences `-Wtruncation`, so nothing else checks that it keeps
+the value. `(uint16_t)min_u32(3600, x)` is at most 3600, but
+`(uint16_t)min_u32(x, y)` can drop the top bits of either.
+
+## `-Wsecret-compare`
+
+Checks that variables and struct fields wiped with `crypto_memzero` or
+`sodium_memzero` are not compared with non-constant-time `memcmp`.
+
+**Reason:** `memcmp` short-circuits on the first differing byte, leaking
+secret bytes (keys, passwords, MACs, cookies) via timing side channels.
 
 ## `-Wsilent-free`
 
@@ -124,6 +150,10 @@ This linter ensures that logically distinct types (represented by different
 typedefs) are not accidentally mixed, even if they have the same underlying
 representation. This is particularly useful for identifiers, indices, and
 role-based types.
+
+Constants can be used as any typedef: literals, global `const` objects of a
+standard type like `UINT32_MAX`, and arithmetic on these. A cast from one
+typedef to another is also an error, as it doesn't convert the value.
 
 ## `-Wtruncation`
 

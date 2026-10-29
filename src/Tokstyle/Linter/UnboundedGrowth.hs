@@ -31,7 +31,6 @@ import           Prettyprinter                             (pretty, (<+>))
 import           Tokstyle.Analysis.AccessPath              (AccessPath (..))
 import           Tokstyle.Cimple.Analysis.CFG              (CFG, Node (..),
                                                             NodeKind (..),
-                                                            fromFunction,
                                                             getFuncName)
 import           Tokstyle.Cimple.Analysis.FunctionPointers (FieldKey,
                                                             FieldTargets,
@@ -40,12 +39,10 @@ import           Tokstyle.Cimple.Analysis.FunctionPointers (FieldKey,
                                                             fieldTargets)
 import           Tokstyle.Cimple.Analysis.Functions        (Function (..),
                                                             accessPath,
-                                                            allocators,
-                                                            assignments, bare,
+                                                            allocators, bare,
                                                             bottomUp, callees,
                                                             definitions, intLit,
                                                             isNullLit,
-                                                            localDecls,
                                                             nodeExprs, nullTest,
                                                             render, rootOf,
                                                             universe)
@@ -126,8 +123,8 @@ fieldKey types fn e = do
 -- | The values given to each local variable.
 definedAs :: Function -> Map String [C.Node (Lexeme Text)]
 definedAs fn = Map.unionWith (++)
-    (Map.fromListWith (++) [ (v, [i]) | (v, Just i) <- localDecls (fnDefn fn) ])
-    (assignments (fnDefn fn))
+    (Map.fromListWith (++) [ (v, [i]) | (v, Just i) <- fnDecls fn ])
+    (fnAssigned fn)
 
 -- | The calls an expression makes, directly or through the local it reads.
 callsIn :: Map String [C.Node (Lexeme Text)] -> C.Node (Lexeme Text) -> [(C.Node (Lexeme Text), Text, [C.Node (Lexeme Text)])]
@@ -219,7 +216,7 @@ localGrowth types fn =
 stmtExprs :: Function -> [(Node, C.Node (Lexeme Text))]
 stmtExprs fn = [ (node, e) | node <- Map.keys cfg, e <- nodeExprs node ]
   where
-    (_, cfg) = fromFunction (fnDefn fn)
+    (_, cfg) = fnCFG fn
 
 -- | Lookup functions, which return a pointer into an array field of an
 -- argument, directly or through another lookup.
@@ -229,7 +226,7 @@ finders types fns = go Map.empty
     go known =
         let known' = Map.fromList [ (fnName f, k) | f <- fns, k : _ <- [mapMaybe (into known f) (returned f)] ]
         in if Map.keysSet known' == Map.keysSet known then known' else go known'
-    returned f = [ e | Fix (Return (Just e)) <- universe (fnDefn f) ]
+    returned f = [ e | Fix (Return (Just e)) <- fnNodes f ]
     into known f e = case bare e of
         Fix (UnaryExpr UopAddress (Fix (ArrayAccess arr _))) -> fieldKey types f arr
         Fix (BinaryExpr arr BopPlus _)                       -> fieldKey types f arr
@@ -242,7 +239,7 @@ finders types fns = go Map.empty
 -- | Functions that may make a list or array smaller, by lowering a count or
 -- calling a function that does.
 shrinkers :: [Function] -> Set Text
-shrinkers fns = go (Set.fromList [ fnName f | f <- fns, any lowers (universe (fnDefn f)) ])
+shrinkers fns = go (Set.fromList [ fnName f | f <- fns, any lowers (fnNodes f) ])
   where
     go known =
         let known' = Set.union known (Set.fromList [ fnName f | f <- fns, any (`Set.member` known) (callees f) ])
@@ -332,7 +329,7 @@ unlimited :: Context -> Summary -> Function -> [Growth]
 unlimited ctx summary fn =
     [ g | (node, g) <- localGrowth (ctxTypes ctx) fn ++ callGrowth, not (limited ctx fn cfg node (growOwner g)) ]
   where
-    (_, cfg) = fromFunction (fnDefn fn)
+    (_, cfg) = fnCFG fn
     defs = definedAs fn
     callGrowth =
         [ (node, g { growOwner = owner, growBy = by, growVia = name : growVia g })
@@ -375,7 +372,7 @@ pointers tus fns = Pointers types targets passed
     passed = Map.fromListWith Set.union
         [ ((g, p), Set.fromList (valueTargets caller a))
         | caller <- fns
-        , Fix (FunctionCall callee args) <- universe (fnDefn caller)
+        , Fix (FunctionCall callee args) <- fnNodes caller
         , Just g <- [getFuncName callee]
         , Just f <- [Map.lookup g byName]
         , (p, a) <- zip (fnParams f) args ]
@@ -392,7 +389,7 @@ calls :: Pointers -> Function -> [Text]
 calls (Pointers types targets passed) f =
     [ name | name <- callees f, name `notElem` fnParams f ] ++
     [ t
-    | Fix (FunctionCall callee _) <- universe (fnDefn f)
+    | Fix (FunctionCall callee _) <- fnNodes f
     , t <- case getFuncName callee of
         Just p | p `elem` fnParams f -> Set.toList (Map.findWithDefault Set.empty (fnName f, p) passed)
         Just _ -> []
@@ -407,10 +404,10 @@ receivers :: Pointers -> [Function] -> [Function]
 receivers ptrs fns =
     [ f
     | f <- fns
-    , let buffers = Set.fromList [ v | Fix (VarDecl _ (L _ _ v) (_ : _)) <- universe (fnDefn f) ]
+    , let buffers = Set.fromList [ v | Fix (VarDecl _ (L _ _ v) (_ : _)) <- fnNodes f ]
     , not (Set.null buffers)
     , or [ name `Set.member` readers && any (usesBuffer buffers) args
-         | Fix (FunctionCall callee args) <- universe (fnDefn f), Just name <- [getFuncName callee] ]
+         | Fix (FunctionCall callee args) <- fnNodes f, Just name <- [getFuncName callee] ]
     ]
   where
     usesBuffer buffers a = case bare a of

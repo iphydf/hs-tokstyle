@@ -5,16 +5,17 @@
 {-# LANGUAGE TupleSections         #-}
 module Tokstyle.Linter.TaggedUnion (descr) where
 
-import           Control.Monad               (forM_, when)
+import           Control.Monad               (forM_, unless, when)
 import           Control.Monad.State.Strict  (State, execState, get, modify,
                                               put)
 import qualified Control.Monad.State.Strict  as State
 import           Data.Fix                    (Fix (..), foldFixM, unFix)
 import           Data.List                   (elemIndex, find, isPrefixOf,
-                                              sortBy)
+                                              partition, sortBy)
 import qualified Data.Map.Strict             as Map
 import           Data.Maybe                  (isJust, mapMaybe)
 import           Data.Ord                    (comparing)
+import qualified Data.Set                    as Set
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Text
 import           Debug.Trace                 (traceM)
@@ -38,9 +39,10 @@ import           Tokstyle.Common.TypeSystem  (StdType (..), TypeDescr (..),
 
 
 data LinterState = LinterState
-    { guards   :: [(Node (C.Lexeme Text), Text, [Text])]
-    , warnings :: [Diagnostic CimplePos]
-    , varTypes :: Map.Map Text Text
+    { guards    :: [(Node (C.Lexeme Text), Text, [Text])]
+    , warnings  :: [Diagnostic CimplePos]
+    , varTypes  :: Map.Map Text Text
+    , constPtrs :: Set.Set Text
     }
 
 instance HasDiagnosticsRich LinterState CimplePos where
@@ -49,9 +51,6 @@ instance HasDiagnosticsRich LinterState CimplePos where
 
 debugging :: Bool
 debugging = False
-
-dtraceM :: String -> State LinterState ()
-dtraceM msg = when debugging (Debug.traceM msg)
 
 dtrace :: String -> a -> a
 dtrace msg = if debugging then Debug.trace msg else id
@@ -129,46 +128,17 @@ isBuiltin _                  = False
 
 needsTagging :: TypeSystem -> TypeDescr -> Bool
 needsTagging ts desc@(UnionDescr (L _ _ uname) members)
-    | uname == "IP_Union" = False
     | all (isBuiltin . snd) members && isCompatible ts members = False
     | otherwise = True
 needsTagging _ _ = False
 
 
+-- | A member goes with the enum constant that is the member name in upper case
+-- after the common prefix of the enum, e.g. `friend_message` with
+-- `TOX_EVENT_FRIEND_MESSAGE`.
 isCorrectTag :: Text -> Text -> Text -> Bool
 isCorrectTag prefix mText tagValue =
-    let -- Normalize by converting to uppercase and splitting into words
-        toWords name = filter (not . Text.null) $ Text.splitOn "_" $ Text.toUpper name
-
-        mWords = toWords mText
-        vFullWords = toWords tagValue
-        vPrefixWords = toWords prefix
-
-        -- Strip prefix words from the beginning of tag words
-        vWords = if vPrefixWords `isPrefixOf` vFullWords
-                 then drop (length vPrefixWords) vFullWords
-                 else vFullWords
-
-        -- Principled matching: m's words must appear as a contiguous sub-sequence in v's words.
-        -- E.g. 'friend_message' matches 'TOX_EVENT_FRIEND_MESSAGE'
-        -- 'ptr' matches 'TAG_PTR'
-        -- 'u32' matches 'UINT32' (we handle this as a single word match)
-
-        isSubSeq [] _ = True
-        isSubSeq _ [] = False
-        isSubSeq sub@(s:ss) (x:xs)
-            | s == x || matchAbbrev s x = ss `isPrefixOf` xs || isSubSeq sub xs
-            | otherwise = isSubSeq sub xs
-
-        matchAbbrev m v =
-            let normalize n = Text.filter (`notElem` ("AEIOU" :: String)) n
-            in normalize m == normalize v
-               || m `Text.isPrefixOf` v
-               || v `Text.isPrefixOf` m
-               || m `Text.isSuffixOf` v
-               || v `Text.isSuffixOf` m
-
-    in isSubSeq mWords vWords
+    Text.stripPrefix prefix tagValue == Just (Text.toUpper mText)
 
 
 -- | Finds all (StructName, UnionMemberName, TagMemberName, UnionTypeName, EnumTypeName, Prefix, [Errors])
@@ -210,10 +180,15 @@ findTaggedUnions ts = concatMap findInStruct (Map.elems ts)
     isPotentialTag (TypeRef EnumRef _) = True
     isPotentialTag _                   = False
 
-    longestCommonPrefix [] = ""
-    longestCommonPrefix (x:xs) = foldl commonPrefix x xs
+    -- The words all constants start with, e.g. `TOX_EVENT_`. The last word of
+    -- a constant is never part of it, so each constant keeps a name.
+    commonPrefix names = case map (init . Text.splitOn "_") names of
+        [] -> ""
+        w:ws -> case foldl commonWords w ws of
+            []     -> ""
+            common -> Text.intercalate "_" common <> "_"
       where
-        commonPrefix a b = Text.pack $ map fst $ takeWhile (uncurry (==)) $ zip (Text.unpack a) (Text.unpack b)
+        commonWords a b = map fst $ takeWhile (uncurry (==)) $ zip a b
 
     checkOrder ename uname =
         case (Map.lookup (Text.toLower ename) ts, Map.lookup (Text.toLower uname) ts) of
@@ -222,14 +197,14 @@ findTaggedUnions ts = concatMap findInStruct (Map.elems ts)
                     getEnumLexeme (EnumMem l) = Just $ lexemeText l
                     getEnumLexeme _           = Nothing
 
-                    prefix = longestCommonPrefix enumLexemes
+                    prefix = commonPrefix enumLexemes
 
                     findMatch n = find (isCorrectTag prefix n) enumLexemes
 
                     unionMatches = map (\(l@(L _ _ n), _) -> (l, findMatch n)) unionMembers
                     matched = filter (isJust . snd) unionMatches
 
-                    -- Heuristic: if at least some members match, it's likely the tag.
+                    -- The enum is the tag if any member goes with one of its constants.
                     isLikelyTag = not (null matched)
                 in if not isLikelyTag
                    then Nothing
@@ -269,6 +244,28 @@ findUntaggedUnions ts = mapMaybe check (Map.elems ts)
 linter :: TypeSystem -> [(Text, Text, Text, Text, Text, Text, [Text])] -> [Text] -> AstActions (State LinterState) Text
 linter ts tagged untagged = actions
   where
+    -- Tagged union members, each with the struct field that holds its union.
+    unionMembers =
+        [ (um, lexemeText m)
+        | (_, um, _, uname, _, _, _) <- tagged
+        , Just (UnionDescr _ members) <- [lookupType uname ts]
+        , (m, _) <- members
+        ]
+
+    -- The struct and tag of each tagged union.
+    owners = [ (uname, (sname, tname)) | (sname, _, tname, uname, _, _, _) <- tagged ]
+
+    -- A tagged union outside a struct has no tag, so nothing can check which
+    -- member is set.
+    checkDetached :: FilePath -> Node (C.Lexeme Text) -> State LinterState ()
+    checkDetached file decl@(Fix (C.VarDecl ty _ _)) =
+        forM_ (getTypeRefNameFromNode ty) $ \uname ->
+            forM_ (lookup uname owners) $ \(sname, tname) ->
+                warnDoc file decl $ "union" <+> backticks (pretty uname)
+                    <+> "must only be used inside" <+> backticks (pretty sname)
+                    <+> "next to its tag" <+> backticks (pretty tname)
+    checkDetached _ _ = return ()
+
     withBoolCtx :: State LinterState a -> State LinterState a
     withBoolCtx act = act
 
@@ -281,6 +278,29 @@ linter ts tagged untagged = actions
     getVarDecl (Fix (C.VarDecl ty (L _ _ name) _)) = (name,) <$> getTypeRefNameFromNode ty
     getVarDecl _                                   = Nothing
 
+    -- Whether a variable of this type points to const, so that a function given
+    -- it can't change the tag of its target.
+    isConstPtrNode ty = case State.evalState (foldFixM collectTypes ty) ts of
+        (t:_) -> pointsToConst t
+        _     -> False
+
+    pointsToConst = \case
+        Pointer t  -> isConst t
+        Nonnull t  -> pointsToConst t
+        Nullable t -> pointsToConst t
+        Owner t    -> pointsToConst t
+        Const t    -> pointsToConst t
+        _          -> False
+
+    isConst = \case
+        Const _    -> True
+        Nonnull t  -> isConst t
+        Nullable t -> isConst t
+        Owner t    -> isConst t
+        _          -> False
+
+    constPtrParams params = Set.fromList [ name | Fix (C.VarDecl ty (L _ _ name) _) <- params, isConstPtrNode ty ]
+
     getTypeOf vt (Fix node) = case node of
         C.VarExpr (L _ _ v) -> Map.lookup v vt
         C.MemberAccess e m -> do
@@ -289,20 +309,32 @@ linter ts tagged untagged = actions
         C.PointerAccess e m -> do
             tName <- getTypeOf vt e
             lookupMemberType tName (lexemeText m)
+        C.ArrayAccess e _ -> getTypeOf vt e
+        C.UnaryExpr C.UopDeref e -> getTypeOf vt e
         C.ParenExpr e -> getTypeOf vt e
         C.CastExpr ty _ -> getTypeRefNameFromNode ty
         _ -> Nothing
 
-    lookupMemberType tName mName =
-        case lookupType tName ts of
-            Just (StructDescr _ members) -> findMember mName members
-            Just (UnionDescr _ members)  -> findMember mName members
-            _                            -> Nothing
+    lookupMemberType tName mName = memberType tName mName >>= getTypeRefName
 
-    findMember mName members =
-        case filter ((== mName) . lexemeText . fst) members of
-            ((_, ty):_) -> getTypeRefName ty
-            _           -> Nothing
+    -- Whether the member is a pointer, so that its target isn't part of the
+    -- object holding it.
+    memberIsPointer tName mName = maybe True isPointer (memberType tName mName)
+
+    memberType tName mName = case lookupType tName ts of
+        Just (StructDescr _ members) -> findMember members
+        Just (UnionDescr _ members)  -> findMember members
+        _                            -> Nothing
+      where
+        findMember = fmap snd . find ((== mName) . lexemeText . fst)
+
+    isPointer = \case
+        Pointer _  -> True
+        Nonnull t  -> isPointer t
+        Nullable t -> isPointer t
+        Owner t    -> isPointer t
+        Const t    -> isPointer t
+        _          -> False
 
     actions = astActions
         { doNode = \file node act ->
@@ -311,16 +343,16 @@ linter ts tagged untagged = actions
                     let matches = filter (\(sn, _, _, _, _, _, _) -> sn == sname) tagged
                     forM_ matches $ \(_, _, _, _, _, _, errs) ->
                         forM_ errs $ \err -> warnDoc file node (pretty err)
-                    act
+                    when (null matches) act
 
                 C.Union (L _ _ uname) _ | uname `elem` untagged -> do
                     warnDoc file node $ "union" <+> backticks (pretty uname) <+> "must be tagged in a struct"
                     act
 
                 C.IfStmt cond trueBody maybeFalseBody -> do
+                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     newGuards <- collectGuards' cond
                     oldGuards <- guards <$> get
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     modify $ \s -> s { guards = newGuards ++ oldGuards }
                     withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } trueBody
 
@@ -346,9 +378,9 @@ linter ts tagged untagged = actions
                         Nothing -> return ()
 
                 C.WhileStmt cond body -> do
+                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     newGuards <- collectGuards' cond
                     oldGuards <- guards <$> get
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     modify $ \s -> s { guards = newGuards ++ oldGuards }
                     withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } body
                     modify $ \s -> s { guards = oldGuards }
@@ -359,12 +391,12 @@ linter ts tagged untagged = actions
 
                 C.ForStmt init_ cond incr body -> do
                     withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } init_
+                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     newGuards <- collectGuards' cond
                     oldGuards <- guards <$> get
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     modify $ \s -> s { guards = newGuards ++ oldGuards }
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } incr
                     withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } body
+                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } incr
                     modify $ \s -> s { guards = oldGuards }
 
                 C.SwitchStmt expr body -> do
@@ -374,12 +406,13 @@ linter ts tagged untagged = actions
                     withBoolCtx $ traverseAst actions' { doNode = \_ -> doNode actions' file } body
 
                 C.TernaryExpr cond trueExpr falseExpr -> do
+                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     newGuards <- collectGuards' cond
                     oldGuards <- guards <$> get
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } cond
                     modify $ \s -> s { guards = newGuards ++ oldGuards }
                     withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } trueExpr
-                    modify $ \s -> s { guards = oldGuards }
+                    negGuards <- collectNegativeGuards' cond
+                    modify $ \s -> s { guards = negGuards ++ oldGuards }
                     withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } falseExpr
                     modify $ \s -> s { guards = oldGuards }
 
@@ -400,31 +433,44 @@ linter ts tagged untagged = actions
                 C.UnaryExpr C.UopNot e -> withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } e
 
                 C.MemberAccess expr mname -> do
-                    checkAccess file expr mname
+                    checkAccess False file expr mname
                     act
 
                 C.PointerAccess expr mname -> do
-                    checkAccess file expr mname
+                    checkAccess False file expr mname
                     act
 
                 C.FunctionDefn _ proto body -> do
                     case unFix proto of
                         C.FunctionPrototype _ _ params -> do
+                            mapM_ (checkDetached file) params
                             let newVars = Map.fromList $ mapMaybe getVarDecl params
                             st <- get
                             let oldVars = varTypes st
-                            put st { guards = [], varTypes = newVars `Map.union` oldVars }
+                            put st { guards = [], varTypes = newVars `Map.union` oldVars, constPtrs = constPtrParams params }
                             traverseAst actions { doNode = \_ -> doNode actions file } body
-                            modify $ \s -> s { guards = guards st, varTypes = oldVars }
+                            modify $ \s -> s { guards = guards st, varTypes = oldVars, constPtrs = constPtrs st }
                         _ -> act
 
                 C.VarDecl ty (L _ _ name) _ -> do
+                    checkDetached file node
                     case getTypeRefNameFromNode ty of
                         Just t -> modify $ \s -> s { varTypes = Map.insert name t (varTypes s) }
                         Nothing -> return ()
+                    modify $ \s -> s { constPtrs = (if isConstPtrNode ty then Set.insert else Set.delete) name (constPtrs s) }
                     act
 
                 C.AssignExpr lhs C.AopEq rhs -> do
+                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } rhs
+                    case unFix lhs of
+                        C.MemberAccess expr mname -> do
+                            checkAccess True file expr mname
+                            traverseAst actions { doNode = \_ -> doNode actions file } expr
+                        C.PointerAccess expr mname -> do
+                            checkAccess True file expr mname
+                            traverseAst actions { doNode = \_ -> doNode actions file } expr
+                        _ -> traverseAst actions { doNode = \_ -> doNode actions file } lhs
+                    forget [lhs]
                     case extractGuards' lhs of
                         [(structExpr, tname)] -> do
                             let cExpr = canonical structExpr
@@ -433,11 +479,16 @@ linter ts tagged untagged = actions
                                 [tagValue] -> modify $ \s -> s { guards = (structExpr, tname, [tagValue]) : guards s }
                                 _          -> return ()
                         _ -> return ()
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } lhs
-                    withBoolCtx $ traverseAst actions { doNode = \_ -> doNode actions file } rhs
 
                 C.Return{} -> withBoolCtx act
-                C.FunctionCall{} -> withBoolCtx act
+                C.FunctionCall _ args -> do
+                    withBoolCtx act
+                    st <- get
+                    let (shared, others) = partition (isConstPtrVar (constPtrs st)) args
+                    forget (map stripArg others)
+                    forM_ (mapMaybe varName shared) $ \v ->
+                        let kept (gExpr, _, _) = not (reaches v gExpr) || inPointee (varTypes st) v gExpr
+                        in modify $ \s -> s { guards = filter kept (guards s) }
 
                 _ -> act
         }
@@ -491,6 +542,57 @@ linter ts tagged untagged = actions
         return (l ++ r)
     collectNegativeGuards' _ = return []
 
+    -- Forget known tags of these objects and of anything reached through them,
+    -- as they were written or passed to a function.
+    forget :: [Node (C.Lexeme Text)] -> State LinterState ()
+    forget objs =
+        let changed = map canonical objs
+        in modify $ \s -> s { guards = filter (\(gExpr, _, _) -> not (any (`elem` changed) (paths gExpr))) (guards s) }
+
+    -- An object and everything it is reached through, e.g. `st->a[i]`,
+    -- `st->a`, `st` and `i`.
+    paths e = canonical e : case unFix e of
+        C.MemberAccess inner _       -> paths inner
+        C.PointerAccess inner _      -> paths inner
+        C.ArrayAccess inner idx      -> paths inner ++ paths idx
+        C.UnaryExpr C.UopDeref inner -> paths inner
+        C.ParenExpr inner            -> paths inner
+        _                            -> []
+
+    -- A function given a pointer to const can still change what's behind
+    -- another pointer stored in the object it points to.
+    reaches v = any ((== Just v) . varName) . paths
+
+    -- Whether the tag of `gExpr` lies in the object `v` points to: `v->tag` or
+    -- `v->a.b.tag`, but not `v->a->tag`.
+    inPointee vt v gExpr = case unFix gExpr of
+        C.VarExpr (L _ _ w) -> w == v
+        C.ParenExpr e       -> inPointee vt v e
+        _                   -> within gExpr && not (pointerMember gExpr)
+      where
+        within e = case unFix e of
+            C.PointerAccess inner _ -> varName inner == Just v
+            C.MemberAccess inner _  -> within inner
+            C.ParenExpr inner       -> within inner
+            _                       -> False
+        pointerMember e = case unFix e of
+            C.PointerAccess inner m -> container inner m
+            C.MemberAccess inner m  -> container inner m
+            C.ParenExpr inner       -> pointerMember inner
+            _                       -> True
+        container inner m = maybe True (`memberIsPointer` lexemeText m) (getTypeOf vt inner)
+
+    varName (Fix (C.VarExpr (L _ _ v))) = Just v
+    varName (Fix (C.ParenExpr e))       = varName e
+    varName _                           = Nothing
+
+    isConstPtrVar consts = maybe False (`Set.member` consts) . varName
+
+    stripArg (Fix (C.UnaryExpr C.UopAddress e)) = stripArg e
+    stripArg (Fix (C.ParenExpr e))              = stripArg e
+    stripArg (Fix (C.CastExpr _ e))             = stripArg e
+    stripArg e                                  = e
+
     alwaysExits (Fix (C.Return _))            = True
     alwaysExits (Fix (C.Break))               = True
     alwaysExits (Fix (C.Continue))            = True
@@ -510,45 +612,26 @@ linter ts tagged untagged = actions
     extractGuards' (Fix (C.ParenExpr e))              = extractGuards' e
     extractGuards' _                                  = []
 
-    checkAccess file expr mname = do
+    checkAccess isWrite file expr mname = do
         let mText = lexemeText mname
-        dtraceM $ "checkAccess for member " ++ Text.unpack mText ++ " in expression " ++ show expr
-        case extractUnionMember expr of
-            Just (structExpr, uName) -> do
-                dtraceM $ "Found union member candidate: " ++ Text.unpack uName ++ " with structExpr " ++ show structExpr
-                st <- get
-                let tName = getTypeOf (varTypes st) structExpr
-                dtraceM $ "Type of structExpr: " ++ show tName
-                case tName of
-                    Just tn -> do
-                        let matches = filter (\(sn, um, _, _, _, _, _) -> sn == tn && um == uName) tagged
-                        dtraceM $ "Matches: " ++ show matches
-                        forM_ matches $ \(_, _, tname, _, _, prefix, _) -> do
-                            let checkedTags = findCheckedTags structExpr tname (guards st)
-                            dtraceM $ "Checking tag " ++ Text.unpack tname ++ " against checkedTags " ++ show checkedTags
-                            if null checkedTags
-                            then do
-                                dtraceM "No check found"
+        forM_ (extractUnionMember expr) $ \(structExpr, uName) -> do
+            st <- get
+            case getTypeOf (varTypes st) structExpr >>= \tn -> tn <$ lookupType tn ts of
+                Just tn ->
+                    forM_ [ (tname, prefix) | (sn, um, tname, _, _, prefix, _) <- tagged, sn == tn, um == uName ] $ \(tname, prefix) ->
+                        case findCheckedTags structExpr tname (guards st) of
+                            [] -> unless isWrite $
                                 warnDoc file mname $ "access to union member" <+> backticks (pretty mText) <+> "is not guarded by a check on" <+> backticks (pretty tname)
-                            else do
-                                let incorrect = filter (not . all (isCorrectTag prefix mText)) checkedTags
-                                when (not $ null incorrect) $ do
-                                    dtraceM $ "WARNING: Incorrect tag(s): " ++ show incorrect
-                                    warnDoc file mname $ "access to union member" <+> backticks (pretty mText) <+> "is not guarded by a check on" <+> backticks (pretty (expectedTag mText))
-                    Nothing -> dtraceM $ "Unknown struct type for member access: " ++ Text.unpack uName
-            Nothing -> dtraceM "Not a union member access"
+                            checkedTags ->
+                                when (any (not . all (isCorrectTag prefix mText)) checkedTags) $
+                                    warnDoc file mname $ "access to union member" <+> backticks (pretty mText) <+> "is not guarded by a check on" <+> backticks (pretty (prefix <> Text.toUpper mText))
+                Nothing ->
+                    when (not isWrite && (uName, mText) `elem` unionMembers) $
+                        warnDoc file mname $ "access to union member" <+> backticks (pretty mText) <+> "can't be checked: the type of the object holding" <+> backticks (pretty uName) <+> "is unknown"
 
-    extractUnionMember (Fix (C.MemberAccess expr uName)) =
-        case unFix expr of
-            C.MemberAccess structExpr _  -> Just (structExpr, lexemeText uName)
-            C.PointerAccess structExpr _ -> Just (structExpr, lexemeText uName)
-            _                            -> Just (expr, lexemeText uName)
-    extractUnionMember (Fix (C.PointerAccess expr uName)) =
-        case unFix expr of
-            C.MemberAccess structExpr _  -> Just (structExpr, lexemeText uName)
-            C.PointerAccess structExpr _ -> Just (structExpr, lexemeText uName)
-            _                            -> Just (expr, lexemeText uName)
-    extractUnionMember _ = Nothing
+    extractUnionMember (Fix (C.MemberAccess expr uName))  = Just (expr, lexemeText uName)
+    extractUnionMember (Fix (C.PointerAccess expr uName)) = Just (expr, lexemeText uName)
+    extractUnionMember _                                  = Nothing
 
     findCheckedTags structExpr tname gs =
         let cExpr = canonical structExpr
@@ -562,8 +645,6 @@ linter ts tagged untagged = actions
     canonical (Fix (C.PointerAccess e (L _ _ m))) = Fix (C.PointerAccess (canonical e) (L (C.AlexPn 0 0 0) C.IdVar m))
     canonical (Fix n) = Fix (fmap canonical n)
 
-    expectedTag mText = "TAG_" <> Text.toUpper mText -- Heuristic for error message
-
 
 
 analyse :: [(FilePath, [Node (C.Lexeme Text)])] -> [Diagnostic CimplePos]
@@ -574,11 +655,21 @@ analyse sources =
 
         linterM = forM_ sources $ \tu -> traverseAst (linter ts tagged untaggedNames) (Common.skip ["third_party/cmp/cmp.h"] tu)
 
-        finalState = execState linterM (LinterState [] [] Map.empty)
+        finalState = execState linterM (LinterState [] [] Map.empty Set.empty)
     in reverse (warnings finalState)
 
 descr :: ([(FilePath, [Node (C.Lexeme Text)])] -> [Diagnostic CimplePos], (Text, Text))
 descr = (analyse, ("tagged-union", Text.unlines
-    [ "Checks that all unions with incompatible types (pointers) in them are tagged,"
-    , "and when accessing their members, the tag is checked."
+    [ "Checks that a union with members of different types is tagged: it lives in"
+    , "a struct next to an enum field that says which member is set. Each member"
+    , "goes with the enum constant that is its name in upper case after the enum's"
+    , "common prefix, e.g. `friend_message` with `TOX_EVENT_FRIEND_MESSAGE`."
+    , ""
+    , "A member can only be read where the tag is known to be its constant, from a"
+    , "`switch` or `if` on the tag or an assignment to it. Writing a member is fine,"
+    , "unless the tag is known to be another constant. The union can't be used away"
+    , "from its struct, since nothing there would say which member is set."
+    , ""
+    , "**Reason:** reading a member other than the one that was written takes its"
+    , "bytes as another type, e.g. a number as a pointer."
     ]))

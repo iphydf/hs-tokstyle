@@ -13,8 +13,8 @@ import           Data.Set                           (Set)
 import qualified Data.Set                           as Set
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Text
-import           Language.Cimple                    (BinaryOp (..), Lexeme (..),
-                                                     NodeF (..), UnaryOp (..))
+import           Language.Cimple                    (Lexeme (..), NodeF (..),
+                                                     UnaryOp (..))
 import qualified Language.Cimple                    as C
 import           Language.Cimple.Diagnostics        (CimplePos, Diagnostic (..),
                                                      DiagnosticLevel (..),
@@ -26,8 +26,8 @@ import           Tokstyle.Analysis.AccessPath       (AccessPath (..),
                                                      isPathPrefixOf)
 import           Tokstyle.Analysis.Dataflow         (Dataflow (..), solve)
 import           Tokstyle.Cimple.Analysis.CFG       (EdgeType (..), Node (..),
-                                                     NodeKind (..),
-                                                     fromFunction, getFuncName)
+                                                     NodeKind (..), getFuncName,
+                                                     isFatalCall)
 import           Tokstyle.Cimple.Analysis.Functions
 import           Tokstyle.Common                    (backticks)
 
@@ -98,7 +98,7 @@ slotGetters fns = go Set.empty
   where
     go s = let s' = Set.fromList [ fnName f | f <- fns, gets s f ] in if s' == s then s else go s'
     gets s f = length (fnParams f) >= 2 && not (null (rets f)) && all (slot s f) (rets f)
-    rets f = [ e | Fix (Return (Just e)) <- universe (fnDefn f) ]
+    rets f = [ e | Fix (Return (Just e)) <- fnNodes f ]
     slot s f e = case bare e of
         e' | isNullLit e'            -> True
         Fix (UnaryExpr UopAddress x) -> under s f x
@@ -106,7 +106,7 @@ slotGetters fns = go Set.empty
     under s f x = case accessPath x of
         Just p | Just r <- rootOf p ->
             (Text.pack r `elem` fnParams f && indexed p)
-            || any (fromGetter s) [ ini | (v, Just ini) <- localDecls (fnDefn f), v == r ]
+            || any (fromGetter s) [ ini | (v, Just ini) <- fnDecls f, v == r ]
         _ -> False
     indexed = \case
         PathIndex{}   -> True
@@ -133,8 +133,8 @@ contextOf getters fn = Context
     , ctxGetters = getters
     }
   where
-    decls = localDecls (fnDefn fn)
-    assigned = assignments (fnDefn fn)
+    decls = fnDecls fn
+    assigned = fnAssigned fn
     values v ini = maybe [] pure ini ++ Map.findWithDefault [] v assigned
     plainVar e = case unFix' (strip e) of
         VarExpr (L _ _ x) -> Just (Text.unpack x)
@@ -237,6 +237,7 @@ atReturns :: Summary -> Set Text -> Function -> [([Outcome], Facts)]
 atReturns summary getters fn =
     [ (outcomes, facts)
     | (n, edges) <- Map.toList cfg
+    , not (aborts n)
     , any (isExit . snd) edges
     , Just st <- [Map.lookup n result]
     , let (outcomes, st') = case n of
@@ -246,7 +247,8 @@ atReturns summary getters fn =
     ]
   where
     ctx = contextOf getters fn
-    (entry, cfg) = fromFunction (fnDefn fn)
+    (entry, cfg) = fnCFG fn
+    aborts n = any (any isFatalCall . universe) (nodeExprs n)
     isExit (Node _ ExitNode) = True
     isExit _                 = False
     declare n st = case n of

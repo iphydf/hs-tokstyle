@@ -39,6 +39,7 @@ library
     Tokstyle.Cimple.Analysis.FunctionPointers
     Tokstyle.Cimple.Analysis.Functions
     Tokstyle.Cimple.Analysis.Declarations
+    Tokstyle.Cimple.Analysis.Threads
     Tokstyle.Cimple.Analysis.Types
     Tokstyle.Cimple.Analysis.Liveness
     Tokstyle.C.Linter.BoolConversion
@@ -49,10 +50,13 @@ library
     Tokstyle.C.Linter.CallbackParams
     Tokstyle.C.Linter.Cast
     Tokstyle.C.Linter.Conversion
+    Tokstyle.C.Linter.ErrnoClobber
     Tokstyle.C.Linter.Interfaces
     Tokstyle.C.Linter.Memcpy
     Tokstyle.C.Linter.Memset
     Tokstyle.C.Linter.Memzero
+    Tokstyle.C.Linter.NarrowingCast
+    Tokstyle.C.Linter.SecretCompare
     Tokstyle.C.Linter.SilentFree
     Tokstyle.C.Linter.SizeArg
     Tokstyle.C.Linter.Sizeof
@@ -71,6 +75,7 @@ library
     Tokstyle.Common.TypeSystem
     Tokstyle.Linter
     Tokstyle.Linter.AccessorNames
+    Tokstyle.Linter.AllocatorSwap
     Tokstyle.Linter.Assert
     Tokstyle.Linter.BooleanReturn
     Tokstyle.Linter.Booleans
@@ -86,12 +91,17 @@ library
     Tokstyle.Linter.DocComments
     Tokstyle.Linter.EnumDefines
     Tokstyle.Linter.EnumNames
+    Tokstyle.Linter.ErrorSentinels
+    Tokstyle.Linter.Frees
     Tokstyle.Linter.FuncPrototypes
     Tokstyle.Linter.FuncScopes
     Tokstyle.Linter.GlobalFuncs
+    Tokstyle.Linter.LockDiscipline
+    Tokstyle.Linter.LockOrder
     Tokstyle.Linter.LoggerCalls
     Tokstyle.Linter.LoggerConst
     Tokstyle.Linter.LoggerNoEscapes
+    Tokstyle.Linter.LoopIndexSkip
     Tokstyle.Linter.MallocCall
     Tokstyle.Linter.MallocType
     Tokstyle.Linter.MemcpyStructs
@@ -103,8 +113,11 @@ library
     Tokstyle.Linter.PartialFailure
     Tokstyle.Linter.ReadAfterReset
     Tokstyle.Linter.Parens
+    Tokstyle.Linter.ReallocLeak
+    Tokstyle.Linter.StaleElement
     Tokstyle.Linter.SwitchIf
     Tokstyle.Linter.TaggedUnion
+    Tokstyle.Linter.ThreadRoles
     Tokstyle.Linter.TypeCheck
     Tokstyle.Linter.TypedefName
     Tokstyle.Linter.UnboundedGrowth
@@ -215,10 +228,13 @@ test-suite testsuite
     Tokstyle.C.Linter.CallbackParamsSpec
     Tokstyle.C.Linter.CastSpec
     Tokstyle.C.Linter.ConversionSpec
+    Tokstyle.C.Linter.ErrnoClobberSpec
     Tokstyle.C.Linter.InterfacesSpec
     Tokstyle.C.Linter.MemcpySpec
     Tokstyle.C.Linter.MemsetSpec
     Tokstyle.C.Linter.MemzeroSpec
+    Tokstyle.C.Linter.NarrowingCastSpec
+    Tokstyle.C.Linter.SecretCompareSpec
     Tokstyle.C.Linter.SilentFreeSpec
     Tokstyle.C.Linter.SizeArgSpec
     Tokstyle.C.Linter.SizeofSpec
@@ -229,6 +245,7 @@ test-suite testsuite
     Tokstyle.C.Linter.WraparoundSpec
     Tokstyle.C.LinterSpec
     Tokstyle.Linter.AccessorNamesSpec
+    Tokstyle.Linter.AllocatorSwapSpec
     Tokstyle.Linter.AssertSpec
     Tokstyle.Linter.BooleanReturnSpec
     Tokstyle.Linter.BooleansSpec
@@ -244,12 +261,17 @@ test-suite testsuite
     Tokstyle.Linter.DocCommentsSpec
     Tokstyle.Linter.EnumDefinesSpec
     Tokstyle.Linter.EnumNamesSpec
+    Tokstyle.Linter.ErrorSentinelsSpec
+    Tokstyle.Linter.FreesSpec
     Tokstyle.Linter.FuncPrototypesSpec
     Tokstyle.Linter.FuncScopesSpec
     Tokstyle.Linter.GlobalFuncsSpec
+    Tokstyle.Linter.LockDisciplineSpec
+    Tokstyle.Linter.LockOrderSpec
     Tokstyle.Linter.LoggerCallsSpec
     Tokstyle.Linter.LoggerConstSpec
     Tokstyle.Linter.LoggerNoEscapesSpec
+    Tokstyle.Linter.LoopIndexSkipSpec
     Tokstyle.Linter.MallocCallSpec
     Tokstyle.Linter.MallocTypeSpec
     Tokstyle.Linter.MemcpyStructsSpec
@@ -261,8 +283,11 @@ test-suite testsuite
     Tokstyle.Linter.PartialFailureSpec
     Tokstyle.Linter.ReadAfterResetSpec
     Tokstyle.Linter.ParensSpec
+    Tokstyle.Linter.ReallocLeakSpec
+    Tokstyle.Linter.StaleElementSpec
     Tokstyle.Linter.SwitchIfSpec
     Tokstyle.Linter.TaggedUnionSpec
+    Tokstyle.Linter.ThreadRolesSpec
     Tokstyle.Linter.TypeCheckSpec
     Tokstyle.Linter.TypedefNameSpec
     Tokstyle.Linter.UnboundedGrowthSpec

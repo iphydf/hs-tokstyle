@@ -48,6 +48,8 @@ import qualified Tokstyle.Linter.OwnershipDecls   as OwnershipDecls
 import qualified Tokstyle.Linter.Parens           as Parens
 import qualified Tokstyle.Linter.PartialFailure   as PartialFailure
 import qualified Tokstyle.Linter.ReadAfterReset   as ReadAfterReset
+import qualified Tokstyle.Linter.ReallocLeak      as ReallocLeak
+import qualified Tokstyle.Linter.StaleElement     as StaleElement
 import qualified Tokstyle.Linter.SwitchIf         as SwitchIf
 import qualified Tokstyle.Linter.TaggedUnion      as TaggedUnion
 import qualified Tokstyle.Linter.TypedefName      as TypedefName
@@ -55,12 +57,19 @@ import qualified Tokstyle.Linter.UnsafeFunc       as UnsafeFunc
 import qualified Tokstyle.Linter.VarUnusedInScope as VarUnusedInScope
 
 import qualified Tokstyle.Linter.AccessorNames    as AccessorNames
+import qualified Tokstyle.Linter.AllocatorSwap    as AllocatorSwap
 import qualified Tokstyle.Linter.Callgraph        as Callgraph
 import qualified Tokstyle.Linter.DanglingField    as DanglingField
 import qualified Tokstyle.Linter.DeclaredOnce     as DeclaredOnce
 import qualified Tokstyle.Linter.DeclsHaveDefns   as DeclsHaveDefns
 import qualified Tokstyle.Linter.DocComments      as DocComments
+import qualified Tokstyle.Linter.ErrorSentinels   as ErrorSentinels
+import qualified Tokstyle.Linter.Frees            as Frees
+import qualified Tokstyle.Linter.LockDiscipline   as LockDiscipline
+import qualified Tokstyle.Linter.LockOrder        as LockOrder
+import qualified Tokstyle.Linter.LoopIndexSkip    as LoopIndexSkip
 import qualified Tokstyle.Linter.MemoryLifetime   as MemoryLifetime
+import qualified Tokstyle.Linter.ThreadRoles      as ThreadRoles
 import qualified Tokstyle.Linter.TypeCheck        as TypeCheck
 import qualified Tokstyle.Linter.UnboundedGrowth  as UnboundedGrowth
 import qualified Tokstyle.SemFmt.EnumFromInt      as EnumFromInt
@@ -101,6 +110,7 @@ localLinters =
     , MemcpyStructs.descr
     , Nesting.descr
     , Parens.descr
+    , ReallocLeak.descr
     , SwitchIf.descr
     , TypedefName.descr
     , UnsafeFunc.descr
@@ -112,18 +122,27 @@ type GlobalLinter = ([TranslationUnit] -> [Diagnostic CimplePos], (Text, Text))
 globalLinters :: [GlobalLinter]
 globalLinters =
     [ AccessorNames.descr
+    , AllocatorSwap.descr
     , Callgraph.descr
     , Constness.descr
     , DeclaredOnce.descr
     , DanglingField.descr
     , DeclsHaveDefns.descr
     , DocComments.descr
+    , ErrorSentinels.descr
+    , Frees.doubleFree
+    , LockDiscipline.descr
+    , LockOrder.descr
+    , LoopIndexSkip.descr
     , MemoryLifetime.descr
     , Nullability.descr
+    , Nullability.nullIntoNonnull
     , NulTerminated.descr
     , OwnershipDecls.descr
     , PartialFailure.descr
     , ReadAfterReset.descr
+    , StaleElement.descr
+    , ThreadRoles.descr
     , TypeCheck.descr
     , TaggedUnion.descr
     , UnboundedGrowth.descr

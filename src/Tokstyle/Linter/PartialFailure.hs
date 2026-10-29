@@ -31,8 +31,7 @@ import           Tokstyle.Analysis.AccessPath         (AccessPath (..),
                                                        isPathPrefixOf)
 import           Tokstyle.Analysis.Dataflow           (Dataflow (..), solve)
 import           Tokstyle.Cimple.Analysis.CFG         (EdgeType (..), Node (..),
-                                                       NodeKind (..),
-                                                       fromFunction)
+                                                       NodeKind (..))
 import           Tokstyle.Cimple.Analysis.Destructors
 import           Tokstyle.Cimple.Analysis.Functions
 import           Tokstyle.Common                      (backticks)
@@ -48,7 +47,7 @@ sizedAllocators = Map.toList allocators ++ [("realloc", 1), ("mem_vrealloc", 2),
 lengthFields :: [Function] -> Set Text
 lengthFields fns = Set.fromList (concatMap fieldsIn (direct ++ throughWrappers))
   where
-    calls = [ (f, name, args) | f <- fns, Fix (FunctionCall callee args) <- universe (fnDefn f), L _ _ name <- [calleeLexeme callee] ]
+    calls = [ (f, name, args) | f <- fns, Fix (FunctionCall callee args) <- fnNodes f, L _ _ name <- [calleeLexeme callee] ]
     sizeArg table name args = [ a | Just i <- [lookup name table], (a : _) <- [drop i args] ]
     direct = concat [ sizeArg sizedAllocators name args | (_, name, args) <- calls ]
     -- The parameters of each function that flow into an allocation size.
@@ -112,8 +111,8 @@ paramOf = \case
     PathDeref p   -> paramOf p
     _             -> Nothing
 
-evalExpr :: Context -> (AccessPath -> Bool) -> C.Node (Lexeme Text) -> Changes -> Changes
-evalExpr ctx outlives = go
+evalExpr :: Context -> Function -> (AccessPath -> Bool) -> C.Node (Lexeme Text) -> Changes -> Changes
+evalExpr ctx fn outlives = go
   where
     go (Fix node) s = case node of
         UnaryExpr op x | op `elem` [UopIncr, UopDecr] ->
@@ -122,7 +121,7 @@ evalExpr ctx outlives = go
         AssignExpr l AopMinus r | Just n <- intLit r -> change l (negate n) (go r s)
         AssignExpr l _ r -> maybe id under (accessPath l) (go r s)
         FunctionCall callee args
-            | gone@(_ : _) <- mapMaybe accessPath (destroyed (ctxDestructors ctx) (Fix node)) ->
+            | gone@(_ : _) <- mapMaybe accessPath (destroyed (ctxDestructors ctx) fn (Fix node)) ->
                 List.foldl' (flip under) (List.foldl' (flip go) s args) gone
             | L _ _ name <- calleeLexeme callee, Just m <- Map.lookup name (ctxGrows ctx) ->
                 List.foldl' (\acc (q, n) -> maybe acc (\p -> changeAt p n (calleeLexeme callee) acc) (argPath args q))
@@ -160,7 +159,7 @@ exits ctx fn =
     , let (s, _, _) = stepSt n st
     ]
   where
-    (entry, cfg) = fromFunction (fnDefn fn)
+    (entry, cfg) = fnCFG fn
     outlives p = throughPointer p && maybe False (`Set.member` ctxLengths ctx) (lastField p)
     isExit (Node _ ExitNode) = True
     isExit _                 = False
@@ -170,7 +169,7 @@ exits ctx fn =
 
     stepSt :: Node -> St -> St
     stepSt n (s, rs, found) =
-        (List.foldl' (flip (evalExpr ctx outlives)) s (nodeExprs n), results rs n, derive rs found n)
+        (List.foldl' (flip (evalExpr ctx fn outlives)) s (nodeExprs n), results rs n, derive rs found n)
     assigned n = case n of
         Node _ (StmtNode (Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) ini))) -> [(v, bare <$> ini)]
         _ -> [ (v, Just (bare r)) | e <- nodeExprs n, Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ r) <- universe e ]
@@ -242,8 +241,8 @@ cleanupsIn ctx fn =
     found = Set.fromList [ v | (v, Fix (FunctionCall _ args)) <- given, any (localIn grown) args ]
     grown = Set.fromList
         [ v | (v, Fix (FunctionCall callee _)) <- given, L _ _ g <- [calleeLexeme callee], g `Map.member` ctxGrows ctx ]
-    given = [ (v, bare r) | (v, Just r) <- localDecls (fnDefn fn) ]
-        ++ [ (v, bare r) | (v, rs) <- Map.toList (assignments (fnDefn fn)), r <- rs ]
+    given = [ (v, bare r) | (v, Just r) <- fnDecls fn ]
+        ++ [ (v, bare r) | (v, rs) <- Map.toList (fnAssigned fn), r <- rs ]
     localIn vs a = case bare a of
         Fix (VarExpr (L _ _ v)) -> Text.unpack v `Set.member` vs
         _                       -> False
@@ -283,7 +282,7 @@ growers ctx shrunk fns = Map.fromList
 shrunkFields :: [Function] -> Set Text
 shrunkFields fns = Set.fromList
     [ Text.pack m
-    | f <- fns, Fix node <- universe (fnDefn f)
+    | f <- fns, Fix node <- fnNodes f
     , Just x <- [lowered node], Just (PathField _ m) <- [accessPath x] ]
   where
     lowered = \case
@@ -296,7 +295,7 @@ shrunkFields fns = Set.fromList
 failureReturns :: Function -> [(C.Node (Lexeme Text), [C.Node (Lexeme Text)])]
 failureReturns fn =
     [ (ret, take i stmts)
-    | Fix (CompoundStmt stmts) <- universe (fnDefn fn)
+    | Fix (CompoundStmt stmts) <- fnNodes fn
     , (i, ret@(Fix (Return e))) <- zip [0 :: Int ..] stmts
     , isFailure fn e
     ]
@@ -325,7 +324,7 @@ cleanupsBefore ds fn before =
     [ (name, v)
     | Fix (ExprStmt call@(Fix (FunctionCall callee _))) <- before
     , L _ _ name <- [calleeLexeme callee]
-    , Fix (VarExpr (L _ _ v')) <- map strip (destroyed ds call)
+    , Fix (VarExpr (L _ _ v')) <- map strip (destroyed ds fn call)
     , let v = Text.unpack v', v `Set.member` locals
     ]
   where
@@ -340,8 +339,8 @@ acquirers fn = Map.mapMaybe single . Map.fromListWith Set.union $
     from r = case bare r of
         Fix (FunctionCall callee _) | L _ _ c <- calleeLexeme callee -> Just c
         _                                                           -> slotFrom calls r
-    given = [ (v, r) | (v, Just r) <- localDecls (fnDefn fn) ]
-        ++ [ (v, r) | (v, rs) <- Map.toList (assignments (fnDefn fn)), r <- rs ]
+    given = [ (v, r) | (v, Just r) <- fnDecls fn ]
+        ++ [ (v, r) | (v, rs) <- Map.toList (fnAssigned fn), r <- rs ]
     calls = Map.mapMaybe single $ Map.fromListWith Set.union
         [ (v, Set.singleton c) | (v, r) <- given, Fix (FunctionCall callee _) <- [bare r], L _ _ c <- [calleeLexeme callee] ]
     single s = case Set.toList s of
@@ -372,7 +371,7 @@ callerCleanups ds statuses fns = Map.keysSet (Map.filterWithKey usual cleaned)
 
 pointerLocals :: Function -> Set String
 pointerLocals fn = Set.fromList
-    [ Text.unpack v | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ v) _)) _) <- universe (fnDefn fn), isPointer ty ]
+    [ Text.unpack v | Fix (VarDeclStmt (Fix (VarDecl ty (L _ _ v) _)) _) <- fnNodes fn, isPointer ty ]
   where
     isPointer ty = not (null [ () | Fix (TyPointer _) <- universe ty ])
 
@@ -385,7 +384,7 @@ statusFunctions :: [Function] -> Map Text (Int, Set Text)
 statusFunctions fns = Map.fromList
     [ (fnName f, (i, okValues))
     | f@Function{fnShape = PtrShape} <- fns
-    , let said = [ (st, isNullLit e) | Fix (CompoundStmt stmts) <- universe (fnDefn f)
+    , let said = [ (st, isNullLit e) | Fix (CompoundStmt stmts) <- fnNodes f
                                   , (k, Fix (Return (Just e))) <- zip [0 :: Int ..] stmts
                                   , let st = lastStatus (reverse (take k stmts)) ]
     , not (null said)
@@ -429,7 +428,7 @@ ownedAtFailures ds statuses fn =
     , Just owned <- [Map.lookup n result]
     ]
   where
-    (entry, cfg) = fromFunction (fnDefn fn)
+    (entry, cfg) = fnCFG fn
     locals = pointerLocals fn
     got = acquirers fn
     step n owned = case n of
@@ -446,7 +445,7 @@ ownedAtFailures ds statuses fn =
         -- Storing a local transfers its ownership to what it is stored in.
         AssignExpr _ _ r | Fix (VarExpr (L _ _ v)) <- strip r -> Set.delete (Text.unpack v) owned
         FunctionCall{} ->
-            owned `Set.difference` Set.fromList [ Text.unpack v | Fix (VarExpr (L _ _ v)) <- map strip (destroyed ds (Fix node)) ]
+            owned `Set.difference` Set.fromList [ Text.unpack v | Fix (VarExpr (L _ _ v)) <- map strip (destroyed ds fn (Fix node)) ]
         _ -> owned
     -- A local that is null on an edge needs no destroying there.
     edge n e owned = case n of
@@ -476,8 +475,8 @@ ownedAtFailures ds statuses fn =
     -- variable and the status values that come with a non-null result.
     linked = Map.fromList
         [ (Text.unpack v, (st, okValues))
-        | (v, r) <- [ (v, r) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) (Just r)) <- universe (fnDefn fn) ]
-                 ++ [ (v, r) | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ r) <- universe (fnDefn fn) ]
+        | (v, r) <- [ (v, r) | Fix (VarDeclStmt (Fix (VarDecl _ (L _ _ v) _)) (Just r)) <- fnNodes fn ]
+                 ++ [ (v, r) | Fix (AssignExpr (Fix (VarExpr (L _ _ v))) _ r) <- fnNodes fn ]
         , Fix (FunctionCall callee args) <- [strip r]
         , L _ _ name <- [calleeLexeme callee]
         , Just (i, okValues) <- [Map.lookup name statuses]

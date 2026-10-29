@@ -158,7 +158,8 @@ data Program = Program
     }
 
 universe :: Expr -> [Expr]
-universe n = n : concatMap universe (toList (unFix n))
+universe top = go top []
+  where go n rest = n : foldr go rest (unFix n)
 
 -- | Every node, with the nodes it's in, innermost first.
 withParents :: Expr -> [(Expr, [Expr])]

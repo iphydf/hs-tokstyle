@@ -85,7 +85,7 @@ spec = do
             , "    m = n;"
             , "}"
             ]
-            [[ "error: assigning int to variable `m` of type Friend_Number [-Wstrict-typedef]"
+            [[ "error: assigning int to `m` of type Friend_Number [-Wstrict-typedef]"
              , "   --> test.c:4:9"
              , "    |"
              , "   4|     m = n;"
@@ -217,7 +217,7 @@ spec = do
             , "    g(f);"
             , "}"
             ]
-            [[ "error: incompatible callback role [-Wstrict-typedef]"
+            [[ "error: passing cb2_t to parameter 'f' of type cb1_t [-Wstrict-typedef]"
              , "   --> test.c:5:7"
              , "    |"
              , "   5|     g(f);"
@@ -268,7 +268,7 @@ spec = do
             , "  set_public((Public_Key)sk);"
             , "}"
             ]
-            [[ "error: strict typedef mismatch [-Wstrict-typedef]"
+            [[ "error: casting Secret_Key to Public_Key [-Wstrict-typedef]"
              , "   --> test.c:7:26"
              , "    |"
              , "   7|   set_public((Public_Key)sk);"
@@ -277,7 +277,7 @@ spec = do
              , "    |                          expected Public_Key (aka struct Key)"
              , "    |                             found Secret_Key (aka struct Key)"
              , "    = note: strict typedefs prevent accidental mixing of logically distinct types"
-             , "    = help: if this is intentional, use an explicit cast"
+             , "    = help: a cast doesn't convert between distinct types; use a function that does"
              ]]
 
     it "allows explicit casts from void* to pointers to strict typedefs" $ do
@@ -319,7 +319,7 @@ spec = do
             , "    m = (Friend_Number)n;"
             , "}"
             ]
-            [[ "error: strict typedef mismatch [-Wstrict-typedef]"
+            [[ "error: casting Group_Number to Friend_Number [-Wstrict-typedef]"
              , "   --> test.c:5:24"
              , "    |"
              , "   5|     m = (Friend_Number)n;"
@@ -328,7 +328,7 @@ spec = do
              , "    |                        expected Friend_Number (aka int)"
              , "    |                           found Group_Number (aka int)"
              , "    = note: strict typedefs prevent accidental mixing of logically distinct types"
-             , "    = help: if this is intentional, use an explicit cast"
+             , "    = help: a cast doesn't convert between distinct types; use a function that does"
              ]]
 
     it "warns on strict typedef mismatch in a callback parameter" $ do
@@ -545,6 +545,69 @@ spec = do
              , "    |       |"
              , "    |       expected Friend_Number (aka int)"
              , "    |          found int"
+             , "    = note: strict typedefs prevent accidental mixing of logically distinct types"
+             , "    = help: if this is intentional, use an explicit cast"
+             ]]
+
+    it "allows constants as any strict typedef" $ do
+        shouldAccept'
+            [ "typedef unsigned int uint32_t;"
+            , "typedef unsigned int Friend_Number;"
+            , "extern const uint32_t UINT32_MAX;"
+            , "Friend_Number none(void) {"
+            , "    return -1;"
+            , "}"
+            , "Friend_Number last(void) {"
+            , "    return UINT32_MAX;"
+            , "}"
+            , "Friend_Number mask(void) {"
+            , "    return 1 << 4 | 2;"
+            , "}"
+            ]
+
+    it "checks both results of a conditional expression" $ do
+        shouldAccept'
+            [ "typedef enum State { DISCONNECTED, CONNECTING } State;"
+            , "typedef struct Chat { State state; } Chat;"
+            , "void f(Chat *chat, int manual) {"
+            , "    chat->state = manual ? DISCONNECTED : CONNECTING;"
+            , "}"
+            ]
+        shouldWarn'
+            [ "typedef int Friend_Number;"
+            , "typedef int Group_Number;"
+            , "Friend_Number f(Friend_Number n, Group_Number g) {"
+            , "    return n > 0 ? n : g;"
+            , "}"
+            ]
+            [[ "error: returning Group_Number from a function expecting Friend_Number [-Wstrict-typedef]"
+             , "   --> test.c:4:24"
+             , "    |"
+             , "   4|     return n > 0 ? n : g;"
+             , "    |                        ^"
+             , "    |                        |"
+             , "    |                        expected Friend_Number (aka int)"
+             , "    |                           found Group_Number (aka int)"
+             , "    = note: strict typedefs prevent accidental mixing of logically distinct types"
+             , "    = help: if this is intentional, use an explicit cast"
+             ]]
+
+    it "names the field an assignment is to" $ do
+        shouldWarn'
+            [ "typedef int Friend_Number;"
+            , "typedef struct Call { Friend_Number friend_number; } Call;"
+            , "void f(Call *call, int n) {"
+            , "    call->friend_number = n;"
+            , "}"
+            ]
+            [[ "error: assigning int to `call->friend_number` of type Friend_Number [-Wstrict-typedef]"
+             , "   --> test.c:4:27"
+             , "    |"
+             , "   4|     call->friend_number = n;"
+             , "    |                           ^"
+             , "    |                           |"
+             , "    |                           expected Friend_Number (aka int)"
+             , "    |                              found int"
              , "    = note: strict typedefs prevent accidental mixing of logically distinct types"
              , "    = help: if this is intentional, use an explicit cast"
              ]]

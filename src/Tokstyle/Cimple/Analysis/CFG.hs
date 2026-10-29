@@ -7,10 +7,12 @@ module Tokstyle.Cimple.Analysis.CFG
     , Edge
     , CFG
     , fromFunction
+    , fromLoopBody
     , getFuncName
+    , isFatalCall
     ) where
 
-import           Control.Monad        (foldM_, forM)
+import           Control.Monad        (foldM_, forM, unless)
 import           Control.Monad.Reader
 import           Control.Monad.State
 import           Data.Fix             (Fix (..), unFix)
@@ -86,19 +88,26 @@ getFuncName (Fix (C.LiteralExpr C.ConstId (C.L _ _ name))) = Just name
 getFuncName (Fix (C.ParenExpr e))                          = getFuncName e
 getFuncName _                                              = Nothing
 
-isTerminating :: C.Node (Lexeme Text) -> Bool
-isTerminating (Fix node) = case node of
-    C.Return _ -> True
-    C.Break    -> True
-    C.Continue -> True
-    C.Goto _   -> True
-    C.ExprStmt e -> isTerminating e
+-- | True if a call or expression terminates the process (never returns).
+isFatalCall :: C.Node (Lexeme Text) -> Bool
+isFatalCall (Fix node) = case node of
+    C.ExprStmt e -> isFatalCall e
     C.FunctionCall f _ -> case getFuncName f of
         Just "abort"        -> True
         Just "exit"         -> True
         Just "LOGGER_FATAL" -> True
+        Just "logger_abort" -> True
         _                   -> False
     _ -> False
+
+isTerminating :: C.Node (Lexeme Text) -> Bool
+isTerminating node@(Fix n) = case n of
+    C.Return _   -> True
+    C.Break      -> True
+    C.Continue   -> True
+    C.Goto _     -> True
+    C.ExprStmt e -> isTerminating e
+    _            -> isFatalCall node
 
 addEdgeM :: Node -> EdgeType -> Node -> State BuildState ()
 addEdgeM from et to = modify $ \s ->
@@ -116,10 +125,24 @@ fromFunction (Fix (FunctionDefn _ _ body)) =
     in (entryNode, stateEdges s4)
 fromFunction _ = (Node 0 ExitNode, Map.empty)
 
+-- | Build a CFG for a loop body where normal completion and `continue` reach
+-- the returned `stepNode` (with no back-edge) and `break` / `return` /
+-- external `goto` exit to `ExitNode`.
+fromLoopBody :: C.Node (Lexeme Text) -> (Node, Node, CFG)
+fromLoopBody body =
+    let (exitNode, s0) = runState (newNodeState ExitNode) (BuildState 0 Map.empty)
+        (stepNode, s1) = runState (newNodeState (StmtNode (Fix (CompoundStmt [])))) s0
+        (entryNode, s2) = runState (newNodeState EntryNode) s1
+        (labels, s3) = runState (execStateT (collectLabels body) Map.empty) s2
+        env = BuildEnv (Just exitNode) (Just stepNode) exitNode labels
+        (actualEntry, s4) = runState (runReaderT (buildStmt body stepNode) env) s3
+        (_, s5) = runState (addEdgeM entryNode Unconditional actualEntry) s4
+    in (entryNode, stepNode, stateEdges s5)
+
 collectLabels :: C.Node (Lexeme Text) -> StateT (Map Text Node) (State BuildState) ()
 collectLabels (Fix node) = case node of
     Label (L _ _ name) body -> do
-        node' <- lift $ newNodeState (StmtNode (Fix node))
+        node' <- lift $ newNodeState (StmtNode (Fix (CompoundStmt [])))
         modify $ Map.insert name node'
         collectLabels body
     CompoundStmt stmts -> mapM_ collectLabels stmts
@@ -128,6 +151,8 @@ collectLabels (Fix node) = case node of
     DoWhileStmt body _ -> collectLabels body
     ForStmt _ _ _ body -> collectLabels body
     SwitchStmt _ cases -> mapM_ collectLabels cases
+    Case _ body -> collectLabels body
+    Default body -> collectLabels body
     PreprocIf _ stmts next -> mapM_ collectLabels stmts >> collectLabels next
     PreprocIfdef _ stmts next -> mapM_ collectLabels stmts >> collectLabels next
     PreprocIfndef _ stmts next -> mapM_ collectLabels stmts >> collectLabels next
@@ -242,8 +267,13 @@ buildStmt (Fix node) next = case node of
     PreprocIfdef cond stmts nextBranch ->
         buildPreprocBranch (Fix $ VarExpr cond) stmts nextBranch next
 
-    PreprocIfndef cond stmts nextBranch ->
-        buildPreprocBranch (Fix $ VarExpr cond) stmts nextBranch next
+    PreprocIfndef cond stmts nextBranch -> do
+        node' <- newNode (BranchNode (Fix $ VarExpr cond))
+        tEntry <- buildStmts stmts next
+        eEntry <- buildStmt nextBranch next
+        lift $ addEdgeM node' FalseBranch tEntry
+        lift $ addEdgeM node' TrueBranch eEntry
+        return node'
 
     PreprocElif cond stmts nextBranch ->
         buildPreprocBranch cond stmts nextBranch next
@@ -267,23 +297,37 @@ buildStmts (s:ss) next = do
 
 buildCases :: [C.Node (Lexeme Text)] -> Node -> Node -> BuildM ()
 buildCases cases switchNode next = do
-    caseEntries <- forM cases $ \c -> case unFix c of
-        Case val body -> do
-            cNode <- newNode (StmtNode c)
-            lift $ addEdgeM switchNode (CaseBranch val) cNode
-            return (cNode, body)
-        Default body -> do
-            dNode <- newNode (StmtNode c)
-            lift $ addEdgeM switchNode DefaultBranch dNode
-            return (dNode, body)
-        _ -> error "invalid switch case"
+    let parsed = map peelCaseHeaders cases
+    caseEntries <- forM parsed $ \case
+        ([], _) -> error "invalid switch case"
+        (headers, body) -> do
+            hNodes <- forM headers $ \edgeType -> do
+                hNode <- newNode (StmtNode (Fix (CompoundStmt [])))
+                lift $ addEdgeM switchNode edgeType hNode
+                return hNode
+            return (hNodes, body)
 
-    foldM_ (\nextCaseEntry (cNode, body) -> do
+    let hasDefault = any (any isDefaultEdge . fst) parsed
+    unless hasDefault $
+        lift $ addEdgeM switchNode DefaultBranch next
+
+    foldM_ (\nextCaseEntry (hNodes, body) -> do
         bodyEntry <- local (\env -> env { envBreak = Just next }) $
             buildStmt body nextCaseEntry
-        lift $ addEdgeM cNode Unconditional bodyEntry
+        mapM_ (\hNode -> lift $ addEdgeM hNode Unconditional bodyEntry) hNodes
         return bodyEntry
         ) next (reverse caseEntries)
+  where
+    isDefaultEdge DefaultBranch = True
+    isDefaultEdge _             = False
+
+    peelCaseHeaders (Fix (Case val inner)) =
+        let (hs, b) = peelCaseHeaders inner
+        in (CaseBranch val : hs, b)
+    peelCaseHeaders (Fix (Default inner)) =
+        let (hs, b) = peelCaseHeaders inner
+        in (DefaultBranch : hs, b)
+    peelCaseHeaders other = ([], other)
 
 buildPreprocBranch :: C.Node (Lexeme Text) -> [C.Node (Lexeme Text)] -> C.Node (Lexeme Text) -> Node -> BuildM Node
 buildPreprocBranch cond stmts nextBranch next = do

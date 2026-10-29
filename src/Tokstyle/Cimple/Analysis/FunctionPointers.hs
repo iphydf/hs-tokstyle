@@ -23,11 +23,12 @@ import           Language.Cimple                    (Lexeme (..), NodeF (..),
                                                      UnaryOp (..))
 import qualified Language.Cimple                    as C
 import           Tokstyle.Cimple.Analysis.Functions (Function (..), constName,
-                                                     definitions, localDecls,
-                                                     universe, valuesUsed)
+                                                     definitions, universe,
+                                                     valuesUsed)
 import           Tokstyle.Cimple.Analysis.Types     (Structs, bare,
-                                                     callbackType, structName,
-                                                     structs, typeIn)
+                                                     callbackType, memberDecls,
+                                                     structName, structs,
+                                                     typeIn)
 import           Tokstyle.Common                    (isClientHeader)
 
 
@@ -96,7 +97,7 @@ fieldTargets tus = Map.fromList [ (k, t) | (Left k, t) <- Map.toList resolved ]
         Fix (UnaryExpr UopAddress f@(Fix (VarExpr (L _ _ g)))) | g `Set.member` functions -> source fn f
         Fix (VarExpr (L _ _ g))
             | Just fn' <- fn, Just i <- List.elemIndex g (fnParams fn') -> FromParam (fnName fn', i)
-            | Just fn' <- fn, g `elem` [ Text.pack v | (v, _) <- localDecls (fnDefn fn') ] -> Value (Anything Set.empty)
+            | Just fn' <- fn, g `elem` [ Text.pack v | (v, _) <- fnDecls fn' ] -> Value (Anything Set.empty)
             | g `Set.member` functions -> Value (Only (Set.singleton g))
         e' | constName e' `elem` [Just "nullptr", Just "NULL"] -> Value (Only Set.empty)
         e' | Just fn' <- fn, Just (x, g) <- fieldOf e'
@@ -123,7 +124,7 @@ fieldTargets tus = Map.fromList [ (k, t) | (Left k, t) <- Map.toList resolved ]
     assigned =
         [ store
         | fn <- fns
-        , Fix (AssignExpr l _ r) <- universe (fnDefn fn)
+        , Fix (AssignExpr l _ r) <- fnNodes fn
         , Just (x, f) <- [fieldOf l]
         , store <- case typeIn types fn x >>= structName of
             Just s | isCallback s f -> [((s, f), source (Just fn) r)]
@@ -137,7 +138,7 @@ fieldTargets tus = Map.fromList [ (k, t) | (Left k, t) <- Map.toList resolved ]
     passed =
         [ ((fnName callee, i), source (Just fn) a)
         | fn <- fns
-        , Fix (FunctionCall (Fix (VarExpr (L _ _ g))) args) <- universe (fnDefn fn)
+        , Fix (FunctionCall (Fix (VarExpr (L _ _ g))) args) <- fnNodes fn
         , Just callee <- [Map.lookup g byName]
         , (i, a) <- zip [0 ..] args ]
         ++ [ ((fnName f, i), Value (Anything Set.empty))
@@ -170,7 +171,7 @@ fieldOf e = case bare e of
 
 fieldOrder :: [(FilePath, [C.Node (Lexeme Text)])] -> Map Text [Text]
 fieldOrder tus = Map.fromList
-    [ (name, [ f | Fix (MemberDecl (Fix (VarDecl _ (L _ _ f) _)) _) <- members ])
+    [ (name, map fst (memberDecls members))
     | (_, nodes) <- tus, node <- nodes, Fix n <- universe node
     , (name, members) <- case n of
         Struct (L _ _ s) ms                     -> [(s, ms)]

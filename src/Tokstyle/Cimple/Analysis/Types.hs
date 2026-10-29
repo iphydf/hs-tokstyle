@@ -5,6 +5,7 @@
 module Tokstyle.Cimple.Analysis.Types
     ( Structs
     , structs
+    , memberDecls
     , structName
     , callbackType
     , typeIn
@@ -28,9 +29,23 @@ callbackType ty = listToMaybe [ name | Fix (TyFunc (L _ _ name)) <- universe ty 
 -- | The declared type of each field of each struct.
 type Structs = Map Text (Map Text (C.Node (Lexeme Text)))
 
+memberDecls :: [C.Node (Lexeme Text)] -> [(Text, C.Node (Lexeme Text))]
+memberDecls = concatMap go
+  where
+    go (Fix node) = case node of
+        MemberDecl (Fix (VarDecl ty (L _ _ f) _)) _ -> [(f, ty)]
+        Commented _ inner                           -> go inner
+        Group ns                                    -> concatMap go ns
+        PreprocIf _ ns e                            -> concatMap go ns ++ go e
+        PreprocIfdef _ ns e                         -> concatMap go ns ++ go e
+        PreprocIfndef _ ns e                        -> concatMap go ns ++ go e
+        PreprocElif _ ns e                          -> concatMap go ns ++ go e
+        PreprocElse ns                              -> concatMap go ns
+        _                                           -> []
+
 structs :: [(FilePath, [C.Node (Lexeme Text)])] -> Structs
 structs tus = Map.fromList
-    [ (name, Map.fromList [ (f, ty) | Fix (MemberDecl (Fix (VarDecl ty (L _ _ f) _)) _) <- members ])
+    [ (name, Map.fromList (memberDecls members))
     | (_, nodes) <- tus, node <- nodes, Fix n <- universe node
     , (name, members) <- case n of
         Struct (L _ _ s) ms                     -> [(s, ms)]
@@ -51,9 +66,8 @@ structName ty = listToMaybe
 typeIn :: Structs -> Function -> C.Node (Lexeme Text) -> Maybe (C.Node (Lexeme Text))
 typeIn types fn = typeOf
   where
-    locals = Map.fromList [ (v, ty) | Fix (VarDecl ty (L _ _ v) _) <- universe (fnDefn fn) ]
     typeOf e = case bare e of
-        Fix (VarExpr (L _ _ v))         -> Map.lookup v locals
+        Fix (VarExpr (L _ _ v))         -> Map.lookup v (fnTypes fn)
         Fix (PointerAccess x (L _ _ f)) -> field x f
         Fix (MemberAccess x (L _ _ f))  -> field x f
         -- `T a[N]` is declared with type `T`, so `a[i]` has the type of `a`.
